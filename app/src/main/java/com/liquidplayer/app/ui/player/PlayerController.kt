@@ -1,5 +1,6 @@
 package com.liquidplayer.app.ui.player
 
+import com.liquidplayer.app.data.DecoderMode
 import com.liquidplayer.app.data.PlaybackEntry
 import com.liquidplayer.app.data.PlaybackStore
 import com.liquidplayer.app.data.ResumeMode
@@ -65,10 +66,27 @@ object PlayerController {
         info: CodecSupport.HevcFileInfo?
     ): Boolean {
         if (support == null) return false
-        if (!support.hardwareDecoder) return true
-        if (info != null && info.isTenBit && !support.hardwareMain10) return true
-        return false
+        return support.needsSoftwareFallback(info)
     }
+
+    /** True when ExoPlayer must put the phone's software decoders first (explicit Software). */
+    fun exoSoftwareFirst(mode: DecoderMode): Boolean = mode == DecoderMode.SOFTWARE
+
+    /**
+     * True when LibVLC must open the file with software decoding.
+     *  - Software: always.
+     *  - Auto: when the handoff is a codec/profile fallback (for example 10-bit HEVC on an
+     *    8-bit hardware decoder), so VLC does not waste a second start on the failed hardware path.
+     *  - Hardware: never, the user asked for hardware decoding.
+     */
+    fun vlcSoftwareFirst(mode: DecoderMode, codecFallback: Boolean): Boolean = when (mode) {
+        DecoderMode.SOFTWARE -> true
+        DecoderMode.AUTO -> codecFallback
+        DecoderMode.HARDWARE -> false
+    }
+
+    /** True when ExoPlayer may rebuild with software decoders after a codec failure. */
+    fun autoSoftwareRebuild(mode: DecoderMode): Boolean = mode == DecoderMode.AUTO
 
     /** True when ExoPlayer's platform software decoder can plausibly decode this HEVC file. */
     fun exoSoftwareMayDecodeHevc(

@@ -51,6 +51,19 @@ object CodecSupport {
         /** Nothing on this phone advertises 10-bit (Main10) HEVC, so ExoPlayer cannot decode it. */
         val hopelessForTenBit: Boolean get() = !hardwareMain10 && !softwareMain10
 
+        /**
+         * True when this phone's hardware decoders cover the file's HEVC profile. A 10-bit
+         * (Main10) file needs a hardware Main10 decoder; unknown file profile counts as covered.
+         */
+        fun hardwareCovers(info: HevcFileInfo?): Boolean {
+            if (!hardwareDecoder) return false
+            if (info != null && info.isTenBit && !hardwareMain10) return false
+            return true
+        }
+
+        /** True when the hardware path cannot decode this file and a software path is needed. */
+        fun needsSoftwareFallback(info: HevcFileInfo?): Boolean = !hardwareCovers(info)
+
         fun summary(): String = when {
             hardwareMain10 -> "HEVC 10-bit hardware"
             hardwareDecoder && softwareMain10 -> "HEVC 8-bit hardware + 10-bit software"

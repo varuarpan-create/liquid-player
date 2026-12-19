@@ -60,7 +60,9 @@ app/src/main/java/com/liquidplayer/app/
 
 ## Notes and limits
 
-- Version 2.0, versionCode 15. Playback repair chain when a decode error happens
+- Version 2.0, versionCode 16. Settings > Decoder has Auto (default), Hardware and Software.
+  Auto tries hardware first and falls back to software/VLC on codec or profile failure.
+  Playback repair chain when a decode error happens
   (ERROR_CODE_DECODING_FAILED / DECODER_INIT_FAILED / DECODER_QUERY_FAILED / broken container):
   1. non-HEVC files are replayed with the software decoders (c2.android.*, omx.google.*) placed first
      while hardware decoders stay in the list,

@@ -82,54 +82,6 @@ import com.liquidplayer.app.ui.theme.TextSecondary
 
 /** Library cards, rows and grids split out of LibraryScreen.kt. */
 @Composable
-internal fun AllContent(
-    items: List<VideoItem>,
-    playback: Map<String, PlaybackEntry>,
-    layout: LayoutMode,
-    columns: Int,
-    onClick: (VideoItem) -> Unit,
-    onLongClick: (VideoItem) -> Unit
-) {
-    if (items.isEmpty()) {
-        EmptyState("Nothing here", "No video matches this filter or search.")
-        return
-    }
-    if (layout == LayoutMode.GRID) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(columns.coerceIn(1, 4)),
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            itemsIndexed(items, key = { _, v -> v.id }) { _, video ->
-                VideoGridCard(
-                    video = video,
-                    entry = playback[video.idKey],
-                    onClick = { onClick(video) },
-                    onLongClick = { onLongClick(video) }
-                )
-            }
-        }
-    } else {
-        LazyColumn(
-            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(items, key = { it.id }) { video ->
-                VideoListRow(
-                    video = video,
-                    entry = playback[video.idKey],
-                    onClick = { onClick(video) },
-                    onLongClick = { onLongClick(video) }
-                )
-            }
-        }
-    }
-}
-
-@Composable
 internal fun RecentContent(
     recent: List<VideoItem>,
     playback: Map<String, PlaybackEntry>,
@@ -205,23 +157,6 @@ internal fun RecentContent(
         }
         items(folders.take(6), key = { "f-${it.id}" }) { folder ->
             FolderRow(folder = folder, modifier = Modifier.padding(horizontal = 18.dp), onClick = { onOpenFolder(folder.id) })
-        }
-    }
-}
-
-@Composable
-internal fun FoldersContent(folders: List<VideoFolder>, onClick: (Long) -> Unit) {
-    if (folders.isEmpty()) {
-        EmptyState("No folders", "Videos are grouped by the folder they live in.")
-        return
-    }
-    LazyColumn(
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        items(folders, key = { it.id }) { folder ->
-            FolderRow(folder = folder, onClick = { onClick(folder.id) })
         }
     }
 }

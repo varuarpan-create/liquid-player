@@ -110,7 +110,7 @@ fun LibraryScreen(
     val playback by app.playback.entries.collectAsStateWithLifecycle()
     val settings by app.settings.state.collectAsStateWithLifecycle()
 
-    var tab by rememberSaveable { mutableStateOf(1) } // 0 Recent, 1 All, 2 Folders
+    // The home screen always shows the Recent page. There are no tabs and no bottom bar.
     var sortMenu by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
     var actionTarget by remember { mutableStateOf<VideoItem?>(null) }
@@ -152,18 +152,6 @@ fun LibraryScreen(
 
     var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
 
-    val shown = remember(filtered, playback, activeFilter) {
-        when (activeFilter) {
-            LibraryFilter.ALL -> filtered
-            LibraryFilter.IN_PROGRESS -> filtered.filter { v ->
-                val p = playback[v.idKey]
-                p != null && p.positionMs > 3000 && !p.completed
-            }
-            LibraryFilter.WATCHED -> filtered.filter { playback[it.idKey]?.completed == true }
-            LibraryFilter.LONG -> filtered.filter { it.durationMs >= 10 * 60 * 1000 }
-        }
-    }
-
     fun play(list: List<VideoItem>, item: VideoItem) {
         val index = list.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
         PlayerActivity.launch(context, list, index)
@@ -194,11 +182,10 @@ fun LibraryScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            if (tab != 2) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                     Box {
                         GlassPill(onClick = { sortMenu = true }) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -276,31 +263,19 @@ fun LibraryScreen(
 
                     Spacer(Modifier.weight(1f))
 
-                    GlassIconButton(
-                        onClick = {
-                            app.settings.setLayout(
-                                if (settings.layout == LayoutMode.GRID) LayoutMode.LIST else LayoutMode.GRID
-                            )
-                        },
-                        size = 36.dp
-                    ) {
-                        Icon(
-                            if (settings.layout == LayoutMode.GRID) Icons.Rounded.ViewList else Icons.Rounded.GridView,
-                            null,
-                            tint = TextPrimary,
-                            modifier = Modifier.size(17.dp)
+                GlassIconButton(
+                    onClick = {
+                        app.settings.setLayout(
+                            if (settings.layout == LayoutMode.GRID) LayoutMode.LIST else LayoutMode.GRID
                         )
-                    }
-                }
-            } else {
-                GlassCard(
-                    shape = RoundedCornerShape(50),
-                    contentPadding = 10.dp
+                    },
+                    size = 36.dp
                 ) {
-                    Text(
-                        if (folders.size == 1) "1 folder" else "${folders.size} folders",
-                        color = TextSecondary,
-                        fontSize = 12.sp
+                    Icon(
+                        if (settings.layout == LayoutMode.GRID) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                        null,
+                        tint = TextPrimary,
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
@@ -342,49 +317,18 @@ fun LibraryScreen(
                     title = "No videos found",
                     message = "Videos you record, download or copy to this device will appear here automatically."
                 )
-                else -> when (tab) {
-                    0 -> RecentContent(
-                        recent = recentEntries,
-                        playback = playback,
-                        folders = folders,
-                        onClick = { item -> play(recentEntries.ifEmpty { filtered }, item) },
-                        onLongClick = { item ->
-                            actionQueue = recentEntries.ifEmpty { filtered }
-                            actionTarget = item
-                        },
-                        onOpenFolder = onOpenFolder
-                    )
-                    1 -> AllContent(
-                        items = shown,
-                        playback = playback,
-                        layout = settings.layout,
-                        columns = settings.gridColumns,
-                        onClick = { item -> play(shown, item) },
-                        onLongClick = { item ->
-                            actionQueue = shown
-                            actionTarget = item
-                        }
-                    )
-                    else -> FoldersContent(
-                        folders = folders,
-                        onClick = onOpenFolder
-                    )
-                }
+                else -> RecentContent(
+                    recent = recentEntries,
+                    playback = playback,
+                    folders = folders,
+                    onClick = { item -> play(recentEntries.ifEmpty { filtered }, item) },
+                    onLongClick = { item ->
+                        actionQueue = recentEntries.ifEmpty { filtered }
+                        actionTarget = item
+                    },
+                    onOpenFolder = onOpenFolder
+                )
             }
-        }
-
-        // Recent / All / Folders sit at the bottom of the list, right above the app's bottom
-        // navigation bar, so the switcher is reachable with the thumb while scrolling.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 94.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GlassPill(selected = tab == 0, onClick = { tab = 0 }) { ChipLabel("Recent", tab == 0) }
-            GlassPill(selected = tab == 1, onClick = { tab = 1 }) { ChipLabel("All", tab == 1) }
-            GlassPill(selected = tab == 2, onClick = { tab = 2 }) { ChipLabel("Folders", tab == 2) }
         }
     }
 

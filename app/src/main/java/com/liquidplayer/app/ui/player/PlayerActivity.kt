@@ -395,9 +395,11 @@ class PlayerActivity : ComponentActivity() {
                     lastDecoder = settings.decoder
                     swTriedFor = -1
                     vlcTriedFor = -1
-                    val sw = settings.decoder == DecoderMode.SW
+                    val sw = PlayerController.exoSoftwareFirst(settings.decoder)
                     if (vlcActive) {
-                        vlc?.reload(software = sw)
+                        val fallback = isHevc(ui.index) &&
+                            PlayerController.hevcNeedsVlc(CodecSupport.cachedHevc(), hevcFileInfo(ui.index))
+                        vlc?.reload(software = PlayerController.vlcSoftwareFirst(settings.decoder, fallback))
                     } else {
                         rebuildPlayer(softwareFirst = sw)
                     }
@@ -422,7 +424,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun buildPlayer() {
         val settings = app.settings.state.value
-        buildPlayer(softwareFirst = settings.decoder == DecoderMode.SW)
+        buildPlayer(softwareFirst = PlayerController.exoSoftwareFirst(settings.decoder))
         ui.engineLabel = exoLabel()
         // LibVLC is created lazily only when the engine routing actually picks it, so a normal
         // hardware ExoPlayer file does not pay LibVLC native startup on the main thread.
@@ -452,6 +454,13 @@ class PlayerActivity : ComponentActivity() {
                 if (merged.isEmpty()) all else merged
             }
             renderers.setMediaCodecSelector(ordered)
+        } else if (settings.decoder == DecoderMode.HARDWARE) {
+            // Explicit Hardware: never let Media3 fall back to a platform software decoder.
+            val hardwareOnly = MediaCodecSelector { mime, secure, tunnel ->
+                MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunnel)
+                    .filterNot { isSoftwareCodec(it.name) }
+            }
+            renderers.setMediaCodecSelector(hardwareOnly)
         }
 
         player = ExoPlayer.Builder(this, renderers).build().apply {
@@ -667,7 +676,9 @@ class PlayerActivity : ComponentActivity() {
             Uri.parse(uriKey),
             target,
             ui.speed,
-            app.settings.state.value.decoder == DecoderMode.SW,
+            // Hardware just failed: Auto drops straight to VLC software (no second hardware
+            // attempt inside VLC), Software stays software, Hardware stays hardware.
+            PlayerController.vlcSoftwareFirst(app.settings.state.value.decoder, codecFallback = true),
             ui.subtitlesEnabled,
             wasPlaying,
             trustedDurMs = entry?.durationMs ?: 0L
@@ -765,7 +776,9 @@ class PlayerActivity : ComponentActivity() {
         // to its software decoders once before telling the user the file is unplayable.
         if (vlcActive) {
             val engine = vlc
-            if (engine != null && !engine.softwareDecoding && vlcSwTriedFor != index) {
+            if (engine != null && !engine.softwareDecoding && vlcSwTriedFor != index &&
+                PlayerController.autoSoftwareRebuild(app.settings.state.value.decoder)
+            ) {
                 vlcSwTriedFor = index
                 ui.hud = "LibVLC hardware decoder stalled · switching to software"
                 ui.hudUntil = System.currentTimeMillis() + 2600
@@ -780,7 +793,9 @@ class PlayerActivity : ComponentActivity() {
             val at = if (pendingResumeTarget > 0L) pendingResumeTarget
                 else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
             if (handOffToVlc(index, at, "Nothing after ${seconds}s · trying the VLC engine", elapsedMs = seconds * 1000L)) return
-            if (!decoderSoftware && canSoftwareDecode(index)) {
+            if (!decoderSoftware && canSoftwareDecode(index) &&
+                PlayerController.autoSoftwareRebuild(app.settings.state.value.decoder)
+            ) {
                 swTriedFor = index
                 ui.hud = "Nothing after ${seconds}s · retrying with software decoders"
                 ui.hudUntil = System.currentTimeMillis() + 2600
@@ -887,11 +902,11 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun autoRepair(error: PlaybackException): Boolean {
         val index = ui.index
+        val mode = app.settings.state.value.decoder
         val hevcFile = isHevc(index)
-        // HEVC: LibVLC is tried first. ExoPlayer's platform software decoder is a dead end for
-        // 10-bit and too slow for most 8-bit HEVC, so rebuilding ExoPlayer in SW mode only adds
-        // another failed start cycle (the old "ExoPlayer -> ExoPlayer SW -> VLC" delay).
-        if (!hevcFile && swTriedFor != index && canSoftwareDecode(index)) {
+        // Auto only: rebuild ExoPlayer with software decoders. Skipped for HEVC and for explicit
+        // Hardware/Software overrides, so a codec failure never makes a second hardware start.
+        if (!hevcFile && PlayerController.autoSoftwareRebuild(mode) && swTriedFor != index && canSoftwareDecode(index)) {
             swTriedFor = index
             ui.hud = "Switching to software decoder"
             ui.hudUntil = System.currentTimeMillis() + 1800
@@ -905,7 +920,7 @@ class PlayerActivity : ComponentActivity() {
                 else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
             if (handOffToVlc(index, at, "Switching to VLC engine")) return true
         }
-        if (hevcFile && swTriedFor != index && !decoderSoftware && canSoftwareDecode(index)) {
+        if (hevcFile && PlayerController.autoSoftwareRebuild(mode) && swTriedFor != index && !decoderSoftware && canSoftwareDecode(index)) {
             swTriedFor = index
             ui.hud = "Switching to software decoder"
             ui.hudUntil = System.currentTimeMillis() + 1800
@@ -1167,11 +1182,15 @@ class PlayerActivity : ComponentActivity() {
             ResumeAction.START -> Unit
         }
         ui.isBuffering = true
+        // Auto + HEVC profile the hardware cannot decode: hand VLC straight to software so
+        // there is no second failed hardware start before the file plays.
+        val codecFallback = isHevc(ui.index) &&
+            PlayerController.hevcNeedsVlc(CodecSupport.cachedHevc(), hevcFileInfo(ui.index))
         engine.load(
             Uri.parse(uriKey),
             startMs,
             ui.speed,
-            s.decoder == DecoderMode.SW,
+            PlayerController.vlcSoftwareFirst(s.decoder, codecFallback),
             ui.subtitlesEnabled,
             autoplay,
             trustedDurMs = entry?.durationMs ?: 0L

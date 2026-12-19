@@ -162,13 +162,25 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                     Divider()
                     ChipsRow(
                         title = "Decoder",
-                        subtitle = if (settings.decoder == DecoderMode.SW)
-                            "Software decoding is slower but fixes broken hardware decoders"
-                        else "Hardware decoding with automatic software fallback",
-                        options = listOf("Hardware" to 0, "Software" to 1),
-                        selected = if (settings.decoder == DecoderMode.SW) 1 else 0,
+                        subtitle = when (settings.decoder) {
+                            DecoderMode.AUTO -> "Hardware decoding first. Falls back to software on codec or profile failure"
+                            DecoderMode.HARDWARE -> "Always use the hardware decoder"
+                            DecoderMode.SOFTWARE -> "Always use software decoding. Slower, but fixes broken hardware decoders"
+                        },
+                        options = listOf("Auto" to 0, "Hardware" to 1, "Software" to 2),
+                        selected = when (settings.decoder) {
+                            DecoderMode.AUTO -> 0
+                            DecoderMode.HARDWARE -> 1
+                            DecoderMode.SOFTWARE -> 2
+                        },
                         onSelect = {
-                            app.settings.setDecoder(if (it == 1) DecoderMode.SW else DecoderMode.HW)
+                            app.settings.setDecoder(
+                                when (it) {
+                                    1 -> DecoderMode.HARDWARE
+                                    2 -> DecoderMode.SOFTWARE
+                                    else -> DecoderMode.AUTO
+                                }
+                            )
                         }
                     )
                 }
@@ -298,7 +310,13 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                                 "Video only, no music or playlist tabs.\n" +
                                 "Playback: Media3 (ExoPlayer) by default, embedded LibVLC for containers " +
                                 "and codecs ExoPlayer cannot open.\n" +
-                                "Decoder: ${if (settings.decoder == DecoderMode.SW) "Software first" else "Hardware first"}.",
+                                "Decoder: ${
+                                    when (settings.decoder) {
+                                        DecoderMode.AUTO -> "Auto (hardware first, software fallback)"
+                                        DecoderMode.HARDWARE -> "Hardware only"
+                                        DecoderMode.SOFTWARE -> "Software first"
+                                    }
+                                }.",
                             color = TextSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp

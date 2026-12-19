@@ -78,4 +78,4 @@ enum class LayoutMode { GRID, LIST }
 
 enum class ResumeMode { ASK, ALWAYS_RESUME, ALWAYS_RESTART, NEVER }
 
-enum class DecoderMode { HW, HW_PLUS, SW }
+enum class DecoderMode { AUTO, HARDWARE, SOFTWARE }
