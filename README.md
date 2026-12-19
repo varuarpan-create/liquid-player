@@ -8,10 +8,14 @@ Two tabs only: Video and Playlist. No music features anywhere.
 Requirements: Android Studio Ladybug or newer (AGP 8.7.3), JDK 17+.
 
 ```
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
-APK output: `app/build/outputs/apk/debug/app-debug.apk`
+APK output: `app/build/outputs/apk/release/app-release.apk`
+
+The release build is signed with the fixed key in `keystore/liquidplayer-release.jks` (alias
+`liquidplayer`, store and key password `liquidplayer`, APK Signature Scheme v2 + v3). Keep this
+keystore in every future build so new versions install as an update over older ones.
 
 Verified in this environment with JDK 21, Android SDK platform 35 and build-tools 35.0.0:
 `BUILD SUCCESSFUL`. The app has not been installed on a phone or emulator, so runtime behaviour
@@ -20,7 +24,7 @@ Verified in this environment with JDK 21, Android SDK platform 35 and build-tool
 ## Install
 
 ```
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 ## Structure
@@ -56,7 +60,7 @@ app/src/main/java/com/liquidplayer/app/
 
 ## Notes and limits
 
-- Version 2.0, versionCode 14. Playback repair chain when a decode error happens
+- Version 2.0, versionCode 15. Playback repair chain when a decode error happens
   (ERROR_CODE_DECODING_FAILED / DECODER_INIT_FAILED / DECODER_QUERY_FAILED / broken container):
   1. non-HEVC files are replayed with the software decoders (c2.android.*, omx.google.*) placed first
      while hardware decoders stay in the list,

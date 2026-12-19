@@ -12,15 +12,29 @@ android {
         applicationId = "com.liquidplayer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 14
+        versionCode = 15
         versionName = "2.0"
         vectorDrawables { useSupportLibrary = true }
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
+    signingConfigs {
+        // Fixed release key kept in the repo so every future build installs as an update.
+        create("release") {
+            storeFile = rootProject.file("keystore/liquidplayer-release.jks")
+            storePassword = "liquidplayer"
+            keyAlias = "liquidplayer"
+            keyPassword = "liquidplayer"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
