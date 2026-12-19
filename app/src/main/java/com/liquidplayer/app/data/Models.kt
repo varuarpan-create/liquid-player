@@ -77,5 +77,3 @@ enum class LibraryFilter { ALL, IN_PROGRESS, WATCHED, LONG }
 enum class LayoutMode { GRID, LIST }
 
 enum class ResumeMode { ASK, ALWAYS_RESUME, ALWAYS_RESTART, NEVER }
-
-enum class DecoderMode { AUTO, HARDWARE, SOFTWARE }

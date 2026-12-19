@@ -29,8 +29,8 @@ import org.videolan.libvlc.util.VLCVideoLayout
  *  - Views are attached only once the VLCVideoLayout is really in a window; attaching a
  *    surface that has no window leaves libvlc without a video output (black screen, audio
  *    only) until the next reload.
- *  - If hardware decoding fails, LibVLC itself retries the same file once with software
- *    decoding before the engine reports an error upward.
+ *  - LibVLC always decodes in software. Hardware decoding is disabled for every media,
+ *    so startup never waits on a hardware decoder attempt or a hardware-to-software retry.
  */
 class VlcEngine(context: Context) {
 
@@ -91,7 +91,6 @@ class VlcEngine(context: Context) {
     private var lastSpeed = 1f
     private var lastSubtitles = true
     private var lastAutoplay = true
-    private var autoSwRetryArmed = true
 
     /**
      * A start / seek position that still has to be delivered to libvlc. libvlc silently drops
@@ -152,26 +151,10 @@ class VlcEngine(context: Context) {
             }
     }
 
-    /**
-     * Hardware decode failed. Before bothering the user, retry once in software: LibVLC's
-     * software path handles plenty of bitstreams that the device hardware decoder rejects.
-     */
+    /** LibVLC is already in software mode, so an error is final and goes straight to the UI. */
     private fun handleEncounteredError() {
-        val uri = currentUri
-        if (!softwareDecoding && autoSwRetryArmed && uri != null) {
-            autoSwRetryArmed = false
-            Log.w(TAG, "hardware decode failed, retrying $uri with software decoding")
-            load(uri, lastStartMs, lastSpeed, true, lastSubtitles, lastAutoplay)
-            // softwareDecoding is now true: let the UI show the SW label immediately.
-            onStateChanged?.invoke()
-            return
-        }
         onError?.invoke(
-            if (softwareDecoding) {
-                "LibVLC could not decode this file even in software mode. The codec is not supported on this device."
-            } else {
-                "LibVLC could not open or decode this file on this device."
-            }
+            "LibVLC could not decode this file in software mode. The codec is not supported on this device."
         )
     }
 
@@ -222,8 +205,8 @@ class VlcEngine(context: Context) {
         lastSpeed = speed.coerceIn(0.25f, 4f)
         lastSubtitles = subtitlesEnabled
         lastAutoplay = autoplay
-        softwareDecoding = softwareDecode
-        autoSwRetryArmed = true
+        // Software decoding always, regardless of the caller's request.
+        softwareDecoding = true
 
         runCatching { mediaPlayer.stop() }
         val media = runCatching { buildMedia(uri) }.getOrElse { error ->
@@ -231,14 +214,8 @@ class VlcEngine(context: Context) {
             onError?.invoke("LibVLC could not open this file (${error.javaClass.simpleName}).")
             return
         }
-        if (softwareDecode) {
-            runCatching { media.setHWDecoderEnabled(false, false) }
-            runCatching { media.addOption(":avcodec-hw=none") }
-        } else {
-            // Hardware first, LibVLC falls back to software on its own if the decoder fails.
-            runCatching { media.setHWDecoderEnabled(true, false) }
-            runCatching { media.addOption(":avcodec-hw=any") }
-        }
+        runCatching { media.setHWDecoderEnabled(false, false) }
+        runCatching { media.addOption(":avcodec-hw=none") }
         runCatching { media.addOption(":no-sub-autodetect-file") }
         if (startTimeHintUsed) {
             runCatching { media.addOption(":start-time=${lastStartMs / 1000.0}") }

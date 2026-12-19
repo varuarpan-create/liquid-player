@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.liquidplayer.app.BuildConfig
 import com.liquidplayer.app.LiquidApp
-import com.liquidplayer.app.data.DecoderMode
 import com.liquidplayer.app.data.ResumeMode
 import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassIconButton
@@ -155,30 +154,6 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                                     3 -> "16:9"
                                     4 -> "4:3"
                                     else -> "Fit"
-                                }
-                            )
-                        }
-                    )
-                    Divider()
-                    ChipsRow(
-                        title = "Decoder",
-                        subtitle = when (settings.decoder) {
-                            DecoderMode.AUTO -> "Hardware decoding first. Falls back to software on codec or profile failure"
-                            DecoderMode.HARDWARE -> "Always use the hardware decoder"
-                            DecoderMode.SOFTWARE -> "Always use software decoding. Slower, but fixes broken hardware decoders"
-                        },
-                        options = listOf("Auto" to 0, "Hardware" to 1, "Software" to 2),
-                        selected = when (settings.decoder) {
-                            DecoderMode.AUTO -> 0
-                            DecoderMode.HARDWARE -> 1
-                            DecoderMode.SOFTWARE -> 2
-                        },
-                        onSelect = {
-                            app.settings.setDecoder(
-                                when (it) {
-                                    1 -> DecoderMode.HARDWARE
-                                    2 -> DecoderMode.SOFTWARE
-                                    else -> DecoderMode.AUTO
                                 }
                             )
                         }
@@ -308,15 +283,8 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                         Text(
                             "Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})  ·  " +
                                 "Video only, no music or playlist tabs.\n" +
-                                "Playback: Media3 (ExoPlayer) by default, embedded LibVLC for containers " +
-                                "and codecs ExoPlayer cannot open.\n" +
-                                "Decoder: ${
-                                    when (settings.decoder) {
-                                        DecoderMode.AUTO -> "Auto (hardware first, software fallback)"
-                                        DecoderMode.HARDWARE -> "Hardware only"
-                                        DecoderMode.SOFTWARE -> "Software first"
-                                    }
-                                }.",
+                                "Playback: Media3 (ExoPlayer) software decoding by default, embedded " +
+                                "LibVLC software decoding for containers and codecs ExoPlayer cannot open.",
                             color = TextSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp

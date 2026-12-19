@@ -25,7 +25,6 @@ data class AppSettings(
     val resumeMode: ResumeMode = ResumeMode.ASK,
     val defaultSpeed: Float = 1.0f,
     val defaultAspect: String = "Fit",
-    val decoder: DecoderMode = DecoderMode.AUTO,
     val amoled: Boolean = true,
     val accentIndex: Int = 0,
     val subtitlesEnabled: Boolean = true,
@@ -58,7 +57,6 @@ class SettingsStore(private val context: Context) {
         val resume = stringPreferencesKey("resume")
         val speed = floatPreferencesKey("speed")
         val aspect = stringPreferencesKey("aspect")
-        val decoder = stringPreferencesKey("decoder")
         val amoled = booleanPreferencesKey("amoled")
         val accent = intPreferencesKey("accent")
         val subs = booleanPreferencesKey("subs")
@@ -84,7 +82,8 @@ class SettingsStore(private val context: Context) {
             resumeMode = p[Keys.resume]?.let { runCatching { ResumeMode.valueOf(it) }.getOrNull() } ?: d.resumeMode,
             defaultSpeed = p[Keys.speed] ?: d.defaultSpeed,
             defaultAspect = p[Keys.aspect] ?: d.defaultAspect,
-            decoder = parseDecoder(p[Keys.decoder]) ?: d.decoder,
+            // Playback is always software-decoded now; the old "decoder" key is ignored and
+            // simply stops being written.
             amoled = p[Keys.amoled] ?: d.amoled,
             accentIndex = p[Keys.accent] ?: d.accentIndex,
             subtitlesEnabled = p[Keys.subs] ?: d.subtitlesEnabled,
@@ -118,7 +117,6 @@ class SettingsStore(private val context: Context) {
             p[Keys.resume] = s.resumeMode.name
             p[Keys.speed] = s.defaultSpeed
             p[Keys.aspect] = s.defaultAspect
-            p[Keys.decoder] = s.decoder.name
             p[Keys.amoled] = s.amoled
             p[Keys.accent] = s.accentIndex
             p[Keys.subs] = s.subtitlesEnabled
@@ -141,21 +139,6 @@ class SettingsStore(private val context: Context) {
     fun setResumeMode(v: ResumeMode) = update { it.copy(resumeMode = v) }
     fun setDefaultSpeed(v: Float) = update { it.copy(defaultSpeed = v) }
     fun setDefaultAspect(v: String) = update { it.copy(defaultAspect = v) }
-    fun setDecoder(v: DecoderMode) = update { it.copy(decoder = v) }
-
-    companion object {
-        /**
-         * Reads a saved decoder preference. Old builds saved HW (hardware first with automatic
-         * software fallback), SW and the removed HW_PLUS ("Fast") option. Map them to the new
-         * modes so an update keeps the user's choice: old HW and HW_PLUS behave like AUTO.
-         */
-        fun parseDecoder(raw: String?): DecoderMode? = when (raw?.trim()?.uppercase()) {
-            "HARDWARE" -> DecoderMode.HARDWARE
-            "SOFTWARE", "SW" -> DecoderMode.SOFTWARE
-            "AUTO", "HW", "HW_PLUS", "FAST" -> DecoderMode.AUTO
-            else -> null
-        }
-    }
     fun setAmoled(v: Boolean) = update { it.copy(amoled = v) }
     fun setAccent(v: Int) = update { it.copy(accentIndex = v) }
     fun setSubtitles(v: Boolean) = update { it.copy(subtitlesEnabled = v) }
