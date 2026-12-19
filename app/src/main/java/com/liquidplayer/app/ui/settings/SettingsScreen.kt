@@ -1,0 +1,400 @@
+package com.liquidplayer.app.ui.settings
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.liquidplayer.app.BuildConfig
+import com.liquidplayer.app.LiquidApp
+import com.liquidplayer.app.data.DecoderMode
+import com.liquidplayer.app.data.ResumeMode
+import com.liquidplayer.app.ui.components.GlassCard
+import com.liquidplayer.app.ui.components.GlassIconButton
+import com.liquidplayer.app.ui.components.GlassPill
+import com.liquidplayer.app.ui.components.ChipLabel
+import com.liquidplayer.app.ui.theme.Accents
+import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.TextPrimary
+import com.liquidplayer.app.ui.theme.TextSecondary
+
+@Composable
+fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
+    val settings by app.settings.state.collectAsStateWithLifecycle()
+    BackHandler { onBack() }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier
+                .statusBarsPadding()
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlassIconButton(onClick = onBack) {
+                Icon(Icons.Rounded.ArrowBack, null, tint = TextPrimary, modifier = Modifier.size(19.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Text("Settings", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+        }
+
+        LazyColumn(
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 40.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            item { SectionTitle("Playback") }
+            item {
+                SettingsCard {
+                    ChipsRow(
+                        title = "Double-tap seek",
+                        subtitle = "How far a double tap skips",
+                        options = listOf("5s" to 5, "10s" to 10, "15s" to 15, "30s" to 30),
+                        selected = settings.seekSeconds,
+                        onSelect = { app.settings.setSeekSeconds(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Long-press speed",
+                        subtitle = "Temporary boost while holding",
+                        options = listOf("1.5x" to 15, "2x" to 20, "3x" to 30, "4x" to 40),
+                        selected = (settings.longPressSpeed * 10).toInt(),
+                        onSelect = { app.settings.setLongPressSpeed(it / 10f) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Default speed",
+                        subtitle = "Speed used when a video has no saved speed",
+                        options = listOf("0.5x" to 50, "0.75x" to 75, "1x" to 100, "1.25x" to 125, "1.5x" to 150, "2x" to 200),
+                        selected = (settings.defaultSpeed * 100).toInt(),
+                        onSelect = { app.settings.setDefaultSpeed(it / 100f) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Resume playback",
+                        subtitle = "What happens when you open a video you did not finish",
+                        options = listOf(
+                            "Ask" to 0,
+                            "Always resume" to 1,
+                            "Always restart" to 2,
+                            "Never" to 3
+                        ),
+                        selected = when (settings.resumeMode) {
+                            ResumeMode.ASK -> 0
+                            ResumeMode.ALWAYS_RESUME -> 1
+                            ResumeMode.ALWAYS_RESTART -> 2
+                            ResumeMode.NEVER -> 3
+                        },
+                        onSelect = { v ->
+                            app.settings.setResumeMode(
+                                when (v) {
+                                    1 -> ResumeMode.ALWAYS_RESUME
+                                    2 -> ResumeMode.ALWAYS_RESTART
+                                    3 -> ResumeMode.NEVER
+                                    else -> ResumeMode.ASK
+                                }
+                            )
+                        }
+                    )
+                    Divider()
+                    SwitchRow(
+                        title = "Autoplay next video",
+                        subtitle = "Continue with the next video in the list when one ends",
+                        checked = settings.autoplayNext,
+                        onChange = { app.settings.setAutoplayNext(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Default aspect ratio",
+                        subtitle = "Applied when a video has no saved ratio",
+                        options = listOf("Fit" to 0, "Crop" to 1, "Stretch" to 2, "16:9" to 3, "4:3" to 4),
+                        selected = when (settings.defaultAspect) {
+                            "Crop" -> 1
+                            "Stretch" -> 2
+                            "16:9" -> 3
+                            "4:3" -> 4
+                            else -> 0
+                        },
+                        onSelect = { v ->
+                            app.settings.setDefaultAspect(
+                                when (v) {
+                                    1 -> "Crop"
+                                    2 -> "Stretch"
+                                    3 -> "16:9"
+                                    4 -> "4:3"
+                                    else -> "Fit"
+                                }
+                            )
+                        }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Decoder",
+                        subtitle = if (settings.decoder == DecoderMode.SW)
+                            "Software decoding is slower but fixes broken hardware decoders"
+                        else "Hardware decoding with automatic software fallback",
+                        options = listOf("Hardware" to 0, "Software" to 1),
+                        selected = if (settings.decoder == DecoderMode.SW) 1 else 0,
+                        onSelect = {
+                            app.settings.setDecoder(if (it == 1) DecoderMode.SW else DecoderMode.HW)
+                        }
+                    )
+                }
+            }
+
+            item { SectionTitle("Gestures") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        title = "Player gestures",
+                        subtitle = "Swipe sideways to seek, up or down for volume (left) and brightness (right), pinch to zoom",
+                        checked = settings.gesturesEnabled,
+                        onChange = { app.settings.setGestures(it) }
+                    )
+                    Divider()
+                    SwitchRow(
+                        title = "Brightness swipe",
+                        subtitle = "Swipe up or down on the right half",
+                        checked = settings.brightnessGesture,
+                        onChange = { app.settings.setBrightnessGesture(it) },
+                        enabled = settings.gesturesEnabled
+                    )
+                    Divider()
+                    SwitchRow(
+                        title = "Volume swipe",
+                        subtitle = "Swipe up or down on the left half",
+                        checked = settings.volumeGesture,
+                        onChange = { app.settings.setVolumeGesture(it) },
+                        enabled = settings.gesturesEnabled
+                    )
+                }
+            }
+
+            item { SectionTitle("Subtitles") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        title = "Show subtitles",
+                        subtitle = "Embedded subtitle tracks are shown when available",
+                        checked = settings.subtitlesEnabled,
+                        onChange = { app.settings.setSubtitles(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Subtitle size",
+                        subtitle = null,
+                        options = listOf("Small" to 0, "Normal" to 1, "Large" to 2, "Huge" to 3),
+                        selected = settings.subtitleSizeIndex,
+                        onSelect = { app.settings.setSubtitleSize(it) }
+                    )
+                }
+            }
+
+            item { SectionTitle("Appearance") }
+            item {
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text("Accent color", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Accents.forEachIndexed { index, accent ->
+                                Box(
+                                    Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.linearGradient(listOf(accent.primary, accent.secondary))
+                                        )
+                                        .border(
+                                            width = if (settings.accentIndex == index) 2.dp else 1.dp,
+                                            color = if (settings.accentIndex == index) Color.White else Color.White.copy(alpha = 0.18f),
+                                            shape = CircleShape
+                                        )
+                                        .clickable { app.settings.setAccent(index) }
+                                )
+                            }
+                        }
+                    }
+                    Divider()
+                    SwitchRow(
+                        title = "Ambient glass glow",
+                        subtitle = "Soft colored light behind the glass surfaces. Off is pure AMOLED black",
+                        checked = settings.amoled,
+                        onChange = { app.settings.setAmoled(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Grid columns",
+                        subtitle = "Library grid density",
+                        options = listOf("2" to 2, "3" to 3, "4" to 4),
+                        selected = settings.gridColumns,
+                        onSelect = { app.settings.setGridColumns(it) }
+                    )
+                }
+            }
+
+            item { SectionTitle("Library") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        title = "Auto refresh",
+                        subtitle = "Watch storage and rescans when new videos appear",
+                        checked = settings.autoRefresh,
+                        onChange = { app.settings.setAutoRefresh(it) }
+                    )
+                    Divider()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Rescan library", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            Text("${app.videos.videos.value.size} videos found", color = TextSecondary, fontSize = 11.5.sp)
+                        }
+                        GlassPill(onClick = { app.videos.refresh() }) {
+                            ChipLabel("Rescan", false)
+                        }
+                    }
+                }
+            }
+
+            item { SectionTitle("About") }
+            item {
+                SettingsCard {
+                    Column {
+                        Text("Liquid Player", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})  ·  " +
+                                "Video only, no music or playlist tabs.\n" +
+                                "Playback: Media3 (ExoPlayer) by default, embedded LibVLC for containers " +
+                                "and codecs ExoPlayer cannot open.\n" +
+                                "Decoder: ${if (settings.decoder == DecoderMode.SW) "Software first" else "Hardware first"}.",
+                            color = TextSecondary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        color = TextSecondary,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 6.dp, top = 10.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
+private fun SettingsCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    GlassCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), contentPadding = 14.dp) {
+        Column(Modifier.fillMaxWidth()) { content() }
+    }
+}
+
+@Composable
+private fun Divider() {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp)
+            .height(1.dp)
+            .background(Color.White.copy(alpha = 0.07f))
+    )
+}
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String?,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = if (enabled) TextPrimary else TextPrimary.copy(alpha = 0.45f),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (subtitle != null) {
+                Text(subtitle, color = TextSecondary, fontSize = 11.5.sp, lineHeight = 15.sp)
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = LocalAccent.current.primary,
+                uncheckedThumbColor = Color(0xFF8A8A96),
+                uncheckedTrackColor = Color.White.copy(alpha = 0.12f),
+                uncheckedBorderColor = Color.White.copy(alpha = 0.16f)
+            )
+        )
+    }
+}
+
+@Composable
+private fun ChipsRow(
+    title: String,
+    subtitle: String?,
+    options: List<Pair<String, Int>>,
+    selected: Int,
+    onSelect: (Int) -> Unit
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(title, color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+        if (subtitle != null) {
+            Text(subtitle, color = TextSecondary, fontSize = 11.5.sp, lineHeight = 15.sp)
+        }
+        Spacer(Modifier.height(9.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { (label, value) ->
+                GlassPill(selected = value == selected, onClick = { onSelect(value) }) {
+                    ChipLabel(label, value == selected)
+                }
+            }
+        }
+    }
+}

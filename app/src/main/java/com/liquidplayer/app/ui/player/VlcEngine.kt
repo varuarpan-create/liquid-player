@@ -1,0 +1,439 @@
+package com.liquidplayer.app.ui.player
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import android.view.View
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
+
+/**
+ * Fallback playback engine built on LibVLC.
+ *
+ * ExoPlayer (Media3) stays the primary engine because it uses the device's hardware
+ * decoders. LibVLC is created for containers Media3 commonly refuses on Android
+ * (AVI, WMV/ASF, FLV, MPEG-PS, TS/M2TS, VOB, OGV and friends) or when the user taps
+ * "Try VLC engine" on a failed file. LibVLC carries its own software decoders, so it
+ * plays far more formats, but it is still bound by the CPU of the device: 4K/8K and AV1
+ * playback quality depends entirely on the phone. Nothing here guarantees universal support.
+ *
+ * Robustness notes for this class:
+ *  - MediaStore files arrive as content:// uris. Those are opened through a real file
+ *    descriptor (and kept open for the whole session) instead of being handed to libvlc
+ *    as a "content://" location string, which the bundled native stack cannot always open.
+ *  - Views are attached only once the VLCVideoLayout is really in a window; attaching a
+ *    surface that has no window leaves libvlc without a video output (black screen, audio
+ *    only) until the next reload.
+ *  - If hardware decoding fails, LibVLC itself retries the same file once with software
+ *    decoding before the engine reports an error upward.
+ */
+class VlcEngine(context: Context) {
+
+    companion object {
+        private const val TAG = "VlcEngine"
+        /** How long libvlc may take to open a (possibly 4K HEVC) input before the first seek. */
+        private const val OPEN_GRACE_MS = 1500L
+        /** A seek counts as landed when the clock is this close to the target. */
+        private const val SEEK_TOLERANCE_MS = 4000L
+        /** Real setTime() attempts for one resume point, spaced out so the demuxer can catch up. */
+        private const val MAX_SEEK_ATTEMPTS = 4
+        private const val SEEK_RETRY_MS = 1200L
+        /** Absolute budget for one pending resume seek; after this the clock wins. */
+        private const val SEEK_TOTAL_BUDGET_MS = 12000L
+    }
+
+    var onStateChanged: (() -> Unit)? = null
+    var onTracksChanged: (() -> Unit)? = null
+    var onEnded: (() -> Unit)? = null
+    var onError: ((String) -> Unit)? = null
+
+    private val appContext: Context = context.applicationContext
+    private val main = Handler(Looper.getMainLooper())
+
+    private val libVlc: LibVLC = LibVLC(
+        appContext,
+        arrayListOf(
+            "--input-fast-seek",
+            "--file-caching=1000",
+            "--audio-time-stretch",
+            "--no-sub-autodetect-file",
+            "--no-video-title-show"
+        )
+    )
+
+    private val mediaPlayer = MediaPlayer(libVlc)
+    val surface: VLCVideoLayout = VLCVideoLayout(context)
+
+    private var released = false
+    private var viewsAttached = false
+    private var currentUri: Uri? = null
+    private var openFd: ParcelFileDescriptor? = null
+    private var lastStartMs = 0L
+    /**
+     * Duration we already know for this file (from the saved playback entry / MediaStore).
+     * Unlike libvlc's live length this does not grow while a fragmented file is being parsed,
+     * so it is the only value allowed to limit a seek target.
+     */
+    private var lastTrustedDurMs = 0L
+    /** How many times this open re-opened itself because setTime() never landed (max 1). */
+    private var resumeReloads = 0
+    private var lastSpeed = 1f
+    private var lastSubtitles = true
+    private var lastAutoplay = true
+    private var autoSwRetryArmed = true
+
+    /**
+     * A start / seek position that still has to be delivered to libvlc. libvlc silently drops
+     * MediaPlayer.setTime() before the input has been opened and demuxed, which is exactly the
+     * window in which a resumed file is being opened: the seek was lost and the video restarted
+     * at 0. The target is kept here and re-applied on every state event until the reported time
+     * actually reaches it.
+     */
+    private var pendingSeekMs = 0L
+    private var pendingSeekTries = 0
+    /** When the current pending seek was armed (0 = none), used for the total budget. */
+    private var pendingSeekArmedAt = 0L
+    /** True once the single wait for the demuxer to open has been used for this seek. */
+    private var openGraceUsed = false
+    private val pendingSeekTask = Runnable { applyPendingSeek() }
+
+    /** True when this engine is currently driving libvlc's software decoders. */
+    var softwareDecoding: Boolean = false
+        private set
+
+    init {
+        mediaPlayer.setEventListener(object : MediaPlayer.EventListener {
+            override fun onEvent(event: MediaPlayer.Event) {
+                if (released) return
+                if (event.type != MediaPlayer.Event.EncounteredError) applyPendingSeek()
+                when (event.type) {
+                    MediaPlayer.Event.Playing,
+                    MediaPlayer.Event.Paused,
+                    MediaPlayer.Event.Stopped,
+                    MediaPlayer.Event.Buffering,
+                    MediaPlayer.Event.LengthChanged -> onStateChanged?.invoke()
+                    MediaPlayer.Event.ESAdded,
+                    MediaPlayer.Event.ESDeleted,
+                    MediaPlayer.Event.ESSelected,
+                    MediaPlayer.Event.Vout -> onTracksChanged?.invoke()
+                    MediaPlayer.Event.EndReached -> onEnded?.invoke()
+                    MediaPlayer.Event.EncounteredError -> handleEncounteredError()
+                    else -> Unit
+                }
+            }
+        })
+        surface.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = attachViews()
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
+    }
+
+    private fun attachViews() {
+        if (released || viewsAttached) return
+        if (!surface.isAttachedToWindow) return
+        runCatching { mediaPlayer.attachViews(surface, null, true, false) }
+            .onSuccess { viewsAttached = true }
+            .onFailure {
+                Log.w(TAG, "attachViews failed", it)
+                onError?.invoke("LibVLC could not attach its video surface (${it.javaClass.simpleName}).")
+            }
+    }
+
+    /**
+     * Hardware decode failed. Before bothering the user, retry once in software: LibVLC's
+     * software path handles plenty of bitstreams that the device hardware decoder rejects.
+     */
+    private fun handleEncounteredError() {
+        val uri = currentUri
+        if (!softwareDecoding && autoSwRetryArmed && uri != null) {
+            autoSwRetryArmed = false
+            Log.w(TAG, "hardware decode failed, retrying $uri with software decoding")
+            onStateChanged?.invoke()
+            load(uri, lastStartMs, lastSpeed, true, lastSubtitles, lastAutoplay)
+            return
+        }
+        onError?.invoke(
+            if (softwareDecoding) {
+                "LibVLC could not decode this file even in software mode. The codec is not supported on this device."
+            } else {
+                "LibVLC could not open or decode this file on this device."
+            }
+        )
+    }
+
+    private fun closeFd() {
+        runCatching { openFd?.close() }
+        openFd = null
+    }
+
+    /**
+     * Builds a Media for the given uri. content:// uris are opened as a file descriptor,
+     * which is what libvlc can actually read; plain file/http uris go through the location
+     * constructor.
+     */
+    private fun buildMedia(uri: Uri): Media {
+        closeFd()
+        if (uri.scheme == "content") {
+            val pfd = runCatching { appContext.contentResolver.openFileDescriptor(uri, "r") }
+                .onFailure { Log.w(TAG, "openFileDescriptor failed for $uri", it) }
+                .getOrNull()
+            if (pfd != null) {
+                openFd = pfd
+                return runCatching { Media(libVlc, pfd.fileDescriptor) }
+                    .getOrElse {
+                        Log.w(TAG, "Media(fd) failed, falling back to uri", it)
+                        closeFd()
+                        Media(libVlc, uri)
+                    }
+            }
+        }
+        return Media(libVlc, uri)
+    }
+
+    fun load(
+        uri: Uri,
+        startMs: Long,
+        speed: Float,
+        softwareDecode: Boolean,
+        subtitlesEnabled: Boolean,
+        autoplay: Boolean,
+        trustedDurMs: Long = 0L
+    ) {
+        if (released) return
+        if (currentUri != uri) resumeReloads = 0
+        currentUri = uri
+        lastStartMs = startMs.coerceAtLeast(0L)
+        lastTrustedDurMs = trustedDurMs.coerceAtLeast(0L)
+        lastSpeed = speed.coerceIn(0.25f, 4f)
+        lastSubtitles = subtitlesEnabled
+        lastAutoplay = autoplay
+        softwareDecoding = softwareDecode
+        autoSwRetryArmed = true
+
+        runCatching { mediaPlayer.stop() }
+        val media = runCatching { buildMedia(uri) }.getOrElse { error ->
+            Log.e(TAG, "cannot build media for $uri", error)
+            onError?.invoke("LibVLC could not open this file (${error.javaClass.simpleName}).")
+            return
+        }
+        if (softwareDecode) {
+            runCatching { media.setHWDecoderEnabled(false, false) }
+            runCatching { media.addOption(":avcodec-hw=none") }
+        } else {
+            // Hardware first, LibVLC falls back to software on its own if the decoder fails.
+            runCatching { media.setHWDecoderEnabled(true, false) }
+            runCatching { media.addOption(":avcodec-hw=any") }
+        }
+        runCatching { media.addOption(":no-sub-autodetect-file") }
+        if (lastStartMs > 1000L) {
+            runCatching { media.addOption(":start-time=${lastStartMs / 1000.0}") }
+        }
+        mediaPlayer.setMedia(media)
+        runCatching { media.release() }
+        runCatching { mediaPlayer.setRate(lastSpeed) }
+        if (!subtitlesEnabled) runCatching { mediaPlayer.setSpuTrack(-1) }
+        if (surface.isAttachedToWindow) attachViews()
+        mediaPlayer.play()
+        // Instead of a single setTime() that libvlc ignores while the input is opening, the
+        // start position is armed and lands as soon as the demuxer is ready.
+        if (lastStartMs > 0L) armPendingSeek(lastStartMs) else pendingSeekMs = 0L
+        if (!autoplay) {
+            // Resume prompt is showing: park on the first frame instead of playing under it.
+            main.postDelayed({
+                if (!released && !lastAutoplay) runCatching { mediaPlayer.pause() }
+            }, 120L)
+        }
+    }
+
+    fun reload(software: Boolean? = null) {
+        val uri = currentUri ?: return
+        load(uri, lastStartMs, lastSpeed, software ?: softwareDecoding, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+    }
+
+    /** Forces software decoding for the current file (used when hardware decode failed). */
+    fun forceSoftware() {
+        val uri = currentUri ?: return
+        // Keep the position the user was actually at: after a failed hardware open libvlc
+        // reports time 0, and reloading from 0 would throw the resume point away.
+        val live = positionMs()
+        val at = if (live > 1000L) live else lastStartMs
+        load(uri, at, lastSpeed, true, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+    }
+
+    fun play() {
+        if (released) return
+        lastAutoplay = true
+        runCatching { mediaPlayer.play() }
+    }
+
+    fun pause() {
+        if (released) return
+        lastAutoplay = false
+        runCatching { mediaPlayer.pause() }
+    }
+
+    fun stop() {
+        if (released) return
+        runCatching { mediaPlayer.stop() }
+    }
+
+    fun seekTo(ms: Long) {
+        if (released) return
+        armPendingSeek(ms)
+    }
+
+    /** Resume a paused file at [ms] and start playing it. */
+    fun resumeAt(ms: Long) {
+        if (released) return
+        armPendingSeek(ms)
+        lastAutoplay = true
+        runCatching { mediaPlayer.play() }
+        applyPendingSeek()
+    }
+
+    /**
+     * Targets [ms] as the playback position. The seek itself is only applied once libvlc has a
+     * live input (and re-applied until the clock really sits at that point), because setTime()
+     * on a media that is still opening is thrown away.
+     *
+     * The target is never clamped against libvlc's own length. For fragmented MP4 (and any
+     * file still being parsed) libvlc reports a provisional length that grows over time, and
+     * clamping a 25:17 resume to "length - 1s" is exactly what made resume land at ~20:12 and,
+     * when the provisional length was a few seconds, at 0.
+     */
+    private fun armPendingSeek(ms: Long) {
+        var target = ms.coerceAtLeast(0L)
+        // Only a duration we already trust (the saved entry's own duration) may limit the
+        // target; libvlc's live length is provisional while the file is being parsed.
+        if (lastTrustedDurMs > 0L && target > lastTrustedDurMs) target = lastTrustedDurMs
+        pendingSeekMs = target
+        pendingSeekTries = 0
+        openGraceUsed = false
+        pendingSeekArmedAt = if (target > 0L) System.currentTimeMillis() else 0L
+        if (target > 0L) lastStartMs = target
+        applyPendingSeek()
+    }
+
+    private fun applyPendingSeek() {
+        if (released || pendingSeekMs <= 0L) return
+        val target = pendingSeekMs
+        if (positionMs() >= target - SEEK_TOLERANCE_MS) {
+            // Only now, with the clock actually at the target, is the pending seek dropped.
+            pendingSeekMs = 0L
+            resumeReloads = 0
+            return
+        }
+        if (pendingSeekArmedAt == 0L) pendingSeekArmedAt = System.currentTimeMillis()
+        if (System.currentTimeMillis() - pendingSeekArmedAt > SEEK_TOTAL_BUDGET_MS) {
+            abandonPendingSeek(target)
+            return
+        }
+        // Input not demuxed yet (length still 0): setTime() would be thrown away, so waiting
+        // does not consume an attempt.
+        if (lengthMs() <= 0L) {
+            if (!openGraceUsed) {
+                openGraceUsed = true
+                schedulePendingSeek(OPEN_GRACE_MS)
+            } else {
+                schedulePendingSeek(SEEK_RETRY_MS)
+            }
+            return
+        }
+        if (pendingSeekTries >= MAX_SEEK_ATTEMPTS) {
+            abandonPendingSeek(target)
+            return
+        }
+        pendingSeekTries++
+        runCatching { mediaPlayer.setTime(target) }
+        schedulePendingSeek(SEEK_RETRY_MS)
+    }
+
+    /**
+     * setTime() never landed. Instead of quietly continuing from wherever libvlc happens to be
+     * (the bug: 25:17 opened at 20:12), re-open the file with :start-time so the demuxer itself
+     * starts at the saved point. Allowed once per open, so a broken file cannot loop.
+     */
+    private fun abandonPendingSeek(target: Long) {
+        pendingSeekMs = 0L
+        if (target <= 0L || resumeReloads > 0) return
+        val uri = currentUri ?: return
+        resumeReloads++
+        load(uri, target, lastSpeed, softwareDecoding, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+    }
+
+    private fun schedulePendingSeek(delayMs: Long) {
+        if (released || pendingSeekMs <= 0L) return
+        main.removeCallbacks(pendingSeekTask)
+        main.postDelayed(pendingSeekTask, delayMs)
+    }
+
+    fun positionMs(): Long = runCatching { mediaPlayer.time }.getOrDefault(0L).coerceAtLeast(0L)
+
+    fun lengthMs(): Long = runCatching { mediaPlayer.length }.getOrDefault(0L).coerceAtLeast(0L)
+
+    fun isPlayingNow(): Boolean = runCatching { mediaPlayer.isPlaying }.getOrDefault(false)
+
+    fun setSpeed(speed: Float) {
+        if (released) return
+        lastSpeed = speed.coerceIn(0.25f, 4f)
+        runCatching { mediaPlayer.setRate(lastSpeed) }
+    }
+
+    fun setAspect(aspect: String) {
+        if (released) return
+        val scale = when (aspect) {
+            "Crop" -> MediaPlayer.ScaleType.SURFACE_FILL
+            "Stretch" -> MediaPlayer.ScaleType.SURFACE_FIT_SCREEN
+            "16:9" -> MediaPlayer.ScaleType.SURFACE_16_9
+            "4:3" -> MediaPlayer.ScaleType.SURFACE_4_3
+            else -> MediaPlayer.ScaleType.SURFACE_BEST_FIT
+        }
+        runCatching { mediaPlayer.setVideoScale(scale) }
+    }
+
+    fun audioOptions(): List<TrackOption> {
+        val tracks = runCatching { mediaPlayer.audioTracks }.getOrNull() ?: return emptyList()
+        val current = runCatching { mediaPlayer.audioTrack }.getOrDefault(-1)
+        return tracks.mapNotNull { track ->
+            track ?: return@mapNotNull null
+            TrackOption("a:${track.id}", track.name ?: "Audio ${track.id}", track.id == current)
+        }
+    }
+
+    fun textOptions(): List<TrackOption> {
+        val tracks = runCatching { mediaPlayer.spuTracks }.getOrNull() ?: return emptyList()
+        val current = runCatching { mediaPlayer.spuTrack }.getOrDefault(-1)
+        return tracks.mapNotNull { track ->
+            track ?: return@mapNotNull null
+            val label = track.name?.takeIf { it.isNotBlank() } ?: "Subtitle ${track.id}"
+            TrackOption("t:${track.id}", label, track.id == current && current >= 0)
+        }
+    }
+
+    fun selectAudio(id: String) {
+        val value = id.toIntOrNull() ?: return
+        runCatching { mediaPlayer.setAudioTrack(value) }
+    }
+
+    fun selectText(id: String?) {
+        val value = id?.toIntOrNull() ?: -1
+        runCatching { mediaPlayer.setSpuTrack(value) }
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        runCatching { main.removeCallbacksAndMessages(null) }
+        runCatching { mediaPlayer.setEventListener(null) }
+        runCatching { mediaPlayer.stop() }
+        runCatching { mediaPlayer.detachViews() }
+        runCatching { mediaPlayer.release() }
+        runCatching { libVlc.release() }
+        closeFd()
+    }
+}
