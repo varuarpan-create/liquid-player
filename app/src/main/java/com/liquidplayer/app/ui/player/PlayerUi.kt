@@ -1,11 +1,16 @@
 package com.liquidplayer.app.ui.player
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -38,6 +43,8 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
@@ -59,6 +66,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +76,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -88,6 +97,7 @@ import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.theme.LocalAccent
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
+import com.liquidplayer.app.ui.theme.crispSpring
 import kotlinx.coroutines.coroutineScope
 import kotlin.math.abs
 import kotlinx.coroutines.delay
@@ -112,7 +122,7 @@ enum class PlayerPanel { NONE, SPEED, ASPECT, TRACKS }
 data class TrackOption(val id: String, val label: String, val selected: Boolean)
 
 /** What a live HUD readout is showing: a bar for a level, plain text for anything else. */
-enum class HudKind { TEXT, VOLUME, BRIGHTNESS }
+enum class HudKind { TEXT, VOLUME, BRIGHTNESS, SEEK }
 
 class PlayerUiState {
     var title by mutableStateOf("Video")
@@ -209,6 +219,12 @@ fun BoxScope.PlayerOverlay(
 ) {
     val accent = LocalAccent.current
     var dragPos by remember { mutableStateOf(-1L) }
+    // Keeps the last open panel on screen while its exit animation plays (ui.panel is already NONE).
+    var lastPanel by remember { mutableStateOf(PlayerPanel.NONE) }
+    val displayPanel = if (ui.panel != PlayerPanel.NONE) ui.panel else lastPanel
+    SideEffect {
+        if (ui.panel != PlayerPanel.NONE) lastPanel = ui.panel
+    }
 
     // auto hide controls while playing
     LaunchedEffect(ui.controlsVisible, ui.hideAt, ui.isPlaying, ui.panel, ui.locked) {
@@ -217,11 +233,6 @@ fun BoxScope.PlayerOverlay(
             delay(wait)
             if (ui.isPlaying) actions.hideControls()
         }
-    }
-    LaunchedEffect(ui.hudUntil, ui.hud) {
-        val h = ui.hud ?: return@LaunchedEffect
-        delay((ui.hudUntil - System.currentTimeMillis()).coerceAtLeast(200L))
-        if (ui.hud == h) ui.hud = null
     }
 
     // ------- gesture surface (below the controls)
@@ -403,57 +414,7 @@ fun BoxScope.PlayerOverlay(
     }
 
     // ------- live gesture HUD (brightness / volume bar, or a plain readout)
-    ui.hud?.let { text ->
-        val levelKind = ui.hudKind != HudKind.TEXT
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Box(
-                Modifier
-                    .safeTopInset()
-                    .padding(top = 14.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite }
-            ) {
-                GlassCard(
-                    shape = RoundedCornerShape(if (levelKind) 18.dp else 24.dp),
-                    contentPadding = 12.dp
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            when (ui.hudKind) {
-                                HudKind.BRIGHTNESS -> Icons.Rounded.Brightness6
-                                HudKind.VOLUME -> Icons.Rounded.VolumeUp
-                                HudKind.TEXT -> Icons.Rounded.Info
-                            },
-                            contentDescription = null,
-                            tint = accent.primary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Text(text, color = TextPrimary, fontSize = 12.sp)
-                            if (levelKind) {
-                                Spacer(Modifier.height(6.dp))
-                                Box(
-                                    Modifier
-                                        .width(116.dp)
-                                        .height(4.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.16f))
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth(ui.hudLevel.coerceIn(0f, 1f))
-                                            .fillMaxHeight()
-                                            .clip(CircleShape)
-                                            .background(accent.primary)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    GestureHud(ui)
 
     // ------- locked state
     if (ui.locked) {
@@ -550,36 +511,44 @@ fun BoxScope.PlayerOverlay(
     }
 
     // ------- controls
-    AnimatedVisibility(
-        visible = ui.controlsVisible && ui.error == null,
-        enter = fadeIn(),
-        exit = fadeOut()
-    ) {
-        Box(Modifier.fillMaxSize()) {
-            // scrims
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.32f)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.62f), Color.Transparent)
-                        )
-                    )
-            )
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.42f)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.9f))
-                        )
-                    )
-            )
+    val controlsShown = ui.controlsVisible && ui.error == null
+    val topOrigin = TransformOrigin(0.5f, 0f)
+    val bottomOrigin = TransformOrigin(0.5f, 1f)
 
-            // top bar
+    // Scrims are drawn instantly, never alpha-animated: no full-screen layer is redrawn while
+    // the video is playing, which keeps frame pacing steady on API 29 devices.
+    if (controlsShown) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.32f)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.62f), Color.Transparent)
+                    )
+                )
+        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.42f)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.9f))
+                    )
+                )
+        )
+    }
+
+    // top bar: compact animated layer (spring scale/translation + short alpha)
+    AnimatedVisibility(
+        visible = controlsShown,
+        enter = controlsEnter(topOrigin),
+        exit = controlsExit(topOrigin),
+        modifier = Modifier.align(Alignment.TopCenter)
+    ) {
+        Box {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -628,13 +597,20 @@ fun BoxScope.PlayerOverlay(
                     Icon(Icons.Rounded.MoreVert, "Tracks and settings", tint = TextPrimary, modifier = Modifier.size(17.dp))
                 }
             }
+        }
+    }
 
-            // center transport
-            Row(
-                Modifier.align(Alignment.Center),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(26.dp)
-            ) {
+    // center transport: crisp spring entry, orange play/pause accent
+    AnimatedVisibility(
+        visible = controlsShown,
+        enter = controlsEnter(),
+        exit = controlsExit(),
+        modifier = Modifier.align(Alignment.Center)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(26.dp)
+        ) {
                 if (ui.total > 1) {
                     GlassIconButton(onClick = { actions.prev() }, size = 42.dp) {
                         Icon(Icons.Rounded.SkipPrevious, "Previous video", tint = TextPrimary, modifier = Modifier.size(20.dp))
@@ -648,11 +624,15 @@ fun BoxScope.PlayerOverlay(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        val scale by animateFloatAsState(if (ui.isPlaying) 1f else 1.06f, label = "playScale")
+                        val scale by animateFloatAsState(
+                            targetValue = if (ui.isPlaying) 1f else 1.08f,
+                            animationSpec = crispSpring(),
+                            label = "playScale"
+                        )
                         Icon(
                             if (ui.ended) Icons.Rounded.Replay else if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             "Play or pause",
-                            tint = TextPrimary,
+                            tint = accent.primary,
                             modifier = Modifier.size(30.dp).graphicsLayer { scaleX = scale; scaleY = scale }
                         )
                     }
@@ -662,12 +642,20 @@ fun BoxScope.PlayerOverlay(
                         Icon(Icons.Rounded.SkipNext, "Next video", tint = TextPrimary, modifier = Modifier.size(20.dp))
                     }
                 }
-            }
+        }
+    }
 
-            // bottom bar
+    // bottom bar + animated sheet panel
+    AnimatedVisibility(
+        visible = controlsShown,
+        enter = controlsEnter(bottomOrigin),
+        exit = controlsExit(bottomOrigin),
+        modifier = Modifier.align(Alignment.BottomCenter)
+    ) {
+        Box {
             Column(
                 Modifier
-                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
                     .safeBottomInset()
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
@@ -746,9 +734,137 @@ fun BoxScope.PlayerOverlay(
                     }
                 }
 
-                if (ui.panel != PlayerPanel.NONE) {
-                    Spacer(Modifier.height(10.dp))
-                    PlayerPanelCard(ui = ui, actions = actions)
+                AnimatedVisibility(
+                    visible = ui.panel != PlayerPanel.NONE,
+                    enter = fadeIn(tween(90)) +
+                        scaleIn(initialScale = 0.94f, animationSpec = crispSpring(), transformOrigin = bottomOrigin) +
+                        slideInVertically(animationSpec = crispSpring()) { it / 5 },
+                    exit = fadeOut(tween(140)) +
+                        scaleOut(targetScale = 0.96f, animationSpec = tween(140), transformOrigin = bottomOrigin) +
+                        slideOutVertically(tween(140)) { it / 8 }
+                ) {
+                    Box(Modifier.padding(top = 10.dp)) {
+                        PlayerPanelCard(ui = ui, actions = actions, panel = displayPanel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Fast, spring-backed reveal for control groups. Uses Compose's graphics-layer transitions
+ * (alpha + scale + a few dp of translation); layout size never animates.
+ */
+private fun controlsEnter(origin: TransformOrigin = TransformOrigin(0.5f, 0.5f)): EnterTransition =
+    fadeIn(tween(80)) +
+        scaleIn(initialScale = 0.94f, animationSpec = crispSpring(), transformOrigin = origin) +
+        slideInVertically(animationSpec = crispSpring()) { it / 12 }
+
+private fun controlsExit(origin: TransformOrigin = TransformOrigin(0.5f, 0.5f)): ExitTransition =
+    fadeOut(tween(140)) +
+        scaleOut(targetScale = 0.97f, animationSpec = tween(140), transformOrigin = origin) +
+        slideOutVertically(tween(140)) { it / 16 }
+
+/**
+ * Gesture readout isolated from [PlayerOverlay]. Only this small composable reads [ui.hud],
+ * [ui.hudKind] and [ui.hudLevel], so a drag update never recomposes the whole player overlay.
+ *
+ * The level fill is a fixed-size track whose inner bar is scaled with graphicsLayer: no layout
+ * pass per drag frame. Enter uses the crisp spring; dismiss is a 160ms fade/scale.
+ */
+@Composable
+private fun GestureHud(ui: PlayerUiState) {
+    val accent = LocalAccent.current
+    val hud = ui.hud
+    var lastHud by remember { mutableStateOf<String?>(null) }
+    var lastKind by remember { mutableStateOf(HudKind.TEXT) }
+    // Draw the live value in the same frame; remember it only so the exit fade keeps the text.
+    val displayHud = hud ?: lastHud
+    val displayKind = if (hud != null) ui.hudKind else lastKind
+    SideEffect {
+        if (hud != null) {
+            lastHud = hud
+            lastKind = ui.hudKind
+        }
+    }
+
+    // Auto-hide timer lives here so [PlayerOverlay] does not read the HUD text state.
+    LaunchedEffect(ui.hudUntil, hud) {
+        val current = hud ?: return@LaunchedEffect
+        delay((ui.hudUntil - System.currentTimeMillis()).coerceAtLeast(200L))
+        if (ui.hud == current) ui.hud = null
+    }
+
+    val levelKind = displayKind == HudKind.VOLUME || displayKind == HudKind.BRIGHTNESS
+    val seekKind = displayKind == HudKind.SEEK
+    val level by animateFloatAsState(
+        targetValue = ui.hudLevel.coerceIn(0f, 1f),
+        animationSpec = crispSpring(),
+        label = "gestureLevel"
+    )
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        AnimatedVisibility(
+            visible = hud != null,
+            enter = fadeIn(tween(80)) +
+                scaleIn(initialScale = 0.88f, animationSpec = crispSpring()) +
+                slideInVertically(animationSpec = crispSpring()) { -it / 8 },
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.94f, animationSpec = tween(160))
+        ) {
+            Box(
+                Modifier
+                    .safeTopInset()
+                    .padding(top = 14.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+            ) {
+                GlassCard(
+                    shape = RoundedCornerShape(if (levelKind) 18.dp else 24.dp),
+                    contentPadding = 12.dp
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            when (displayKind) {
+                                HudKind.BRIGHTNESS -> Icons.Rounded.Brightness6
+                                HudKind.VOLUME -> Icons.Rounded.VolumeUp
+                                HudKind.SEEK -> if (displayHud?.startsWith("+") == true) Icons.Rounded.FastForward else Icons.Rounded.FastRewind
+                                HudKind.TEXT -> Icons.Rounded.Info
+                            },
+                            contentDescription = null,
+                            tint = accent.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                displayHud.orEmpty(),
+                                color = if (seekKind) accent.primary else TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (seekKind) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            if (levelKind) {
+                                Spacer(Modifier.height(6.dp))
+                                Box(
+                                    Modifier
+                                        .width(116.dp)
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.16f))
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                scaleX = level
+                                                transformOrigin = TransformOrigin(0f, 0.5f)
+                                            }
+                                            .clip(CircleShape)
+                                            .background(accent.primary)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

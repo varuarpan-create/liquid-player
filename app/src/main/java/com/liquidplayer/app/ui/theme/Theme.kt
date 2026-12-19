@@ -1,5 +1,7 @@
 package com.liquidplayer.app.ui.theme
 
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -27,6 +29,12 @@ val Accents = listOf(
 )
 
 val LocalAccent = staticCompositionLocalOf { Accents[0] }
+
+/**
+ * Crisp, fast spring used by player controls, sheets and gesture indicators. The high stiffness
+ * settles in a few frames and the 0.85 damping gives a small settle without a long wobble.
+ */
+fun <T> crispSpring(): SpringSpec<T> = spring(dampingRatio = 0.85f, stiffness = 550f)
 
 /*
  * Ambient bloom budget. The canvas behind the library used to paint a radial gradient with the

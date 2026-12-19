@@ -4,8 +4,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -66,6 +64,7 @@ import com.liquidplayer.app.ui.theme.GlowSecondaryAlpha
 import com.liquidplayer.app.ui.theme.LocalAccent
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
+import com.liquidplayer.app.ui.theme.crispSpring
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -206,8 +205,8 @@ fun GlassPill(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (pressed) 0.95f else 1f,
+        animationSpec = crispSpring(),
         label = "pillScale"
     )
     val shape = CircleShape
@@ -261,8 +260,8 @@ fun GlassIconButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.9f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (pressed) 0.88f else 1f,
+        animationSpec = crispSpring(),
         label = "iconScale"
     )
     Box(

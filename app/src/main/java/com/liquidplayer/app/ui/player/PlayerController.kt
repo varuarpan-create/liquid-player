@@ -51,4 +51,33 @@ object PlayerController {
     /** True when a position update is too close to the end to be written without EndReached. */
     fun isNearEnd(positionMs: Long, durationMs: Long): Boolean =
         PlaybackStore.isNearEnd(positionMs, durationMs)
+
+    /**
+     * Single engine decision for a HEVC file, from cached capability + header probes only.
+     * ExoPlayer is kept only when the phone's hardware decoder covers the file profile:
+     *  - no hardware HEVC decoder -> LibVLC,
+     *  - 10-bit (Main10) file without a hardware Main10 decoder -> LibVLC up front.
+     * Software decoders are never chosen here: LibVLC's own decoders are faster and
+     * already active, so there is no ExoPlayer software rebuild first.
+     */
+    fun hevcNeedsVlc(
+        support: CodecSupport.HevcSupport?,
+        info: CodecSupport.HevcFileInfo?
+    ): Boolean {
+        if (support == null) return false
+        if (!support.hardwareDecoder) return true
+        if (info != null && info.isTenBit && !support.hardwareMain10) return true
+        return false
+    }
+
+    /** True when ExoPlayer's platform software decoder can plausibly decode this HEVC file. */
+    fun exoSoftwareMayDecodeHevc(
+        support: CodecSupport.HevcSupport?,
+        info: CodecSupport.HevcFileInfo?
+    ): Boolean {
+        if (support == null) return true
+        if (!support.softwareDecoder) return false
+        if (info != null && info.isTenBit) return support.softwareMain10
+        return true
+    }
 }

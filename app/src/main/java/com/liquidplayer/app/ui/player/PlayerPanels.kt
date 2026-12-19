@@ -98,7 +98,11 @@ import kotlinx.coroutines.launch
  * on the gesture surface, HUD and transport controls.
  */
 @Composable
-internal fun PlayerPanelCard(ui: PlayerUiState, actions: PlayerActions) {
+internal fun PlayerPanelCard(
+    ui: PlayerUiState,
+    actions: PlayerActions,
+    panel: PlayerPanel = ui.panel
+) {
     val accent = LocalAccent.current
     GlassCard(
         Modifier.fillMaxWidth(),
@@ -106,7 +110,7 @@ internal fun PlayerPanelCard(ui: PlayerUiState, actions: PlayerActions) {
         contentPadding = 14.dp
     ) {
         Column(Modifier.fillMaxWidth()) {
-            when (ui.panel) {
+            when (panel) {
                 PlayerPanel.SPEED -> {
                     Text("Playback speed", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(10.dp))

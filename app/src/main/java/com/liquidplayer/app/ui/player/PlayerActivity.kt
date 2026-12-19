@@ -71,6 +71,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 @UnstableApi
@@ -92,7 +93,7 @@ class PlayerActivity : ComponentActivity() {
         /** Lowest window brightness we allow: full black would look like the player froze. */
         private const val MIN_BRIGHTNESS = 0.02f
         /** How long a live gesture readout stays on screen after the finger leaves. */
-        private const val HUD_HOLD_MS = 750L
+        private const val HUD_HOLD_MS = 600L
 
         /**
          * Hard startup budget. A file may not leave the user staring at a spinner forever:
@@ -240,11 +241,18 @@ class PlayerActivity : ComponentActivity() {
     private var loadStartedAt = 0L
     private val firstFrameWatchdog = Runnable { onFirstFrameTimeout() }
 
+    /** Wrapper so a null probe result (profile not exposed) can also be cached. */
+    private data class HevcProbe(val info: CodecSupport.HevcFileInfo?)
+
     /**
-     * HEVC profile of each file, read once from the container header and cached. A null value is
-     * cached too (profile not exposed), so a file is never probed twice.
+     * HEVC profile of each file, read once from the container header on IO and cached. A null
+     * value is cached too (profile not exposed), so a file is never probed twice. Concurrent
+     * because the probe runs on IO while routeToVlc reads the cache on the main thread.
      */
-    private val hevcFileCache = HashMap<String, CodecSupport.HevcFileInfo?>()
+    private val hevcFileCache = ConcurrentHashMap<String, HevcProbe>()
+
+    /** Guards an async pre-start probe: a newer playIndex/onNewIntent cancels the old one. */
+    private var startGeneration = 0
 
     /** Per-file guard for the "audio plays, no picture" watchdog. */
     private var silentFailureTriedFor = -1
@@ -324,14 +332,8 @@ class PlayerActivity : ComponentActivity() {
         ui.index = 0
         ui.total = 1
         ui.error = null
-        applyEngineFor(0)
-        if (vlcActive) {
-            startVlc(uris[0], null, app.settings.state.value)
-        } else {
-            bindQueue(0)
-            preparePlayback(0)
-        }
-        armVideoWatchdog(0)
+        bindQueue(0)
+        startPlaybackAt(0)
     }
 
 
@@ -373,16 +375,15 @@ class PlayerActivity : ComponentActivity() {
         ui.index = start
         ui.total = uris.size
         buildPlayer()
+        ui.engineLabel = exoLabel()
         val settings = app.settings.state.value
         ui.aspect = settings.defaultAspect
         ui.brightness = currentScreenBrightness()
         ui.volume = currentVolume()
         ui.subtitlesEnabled = settings.subtitlesEnabled
         ui.hideAt = System.currentTimeMillis() + CONTROLS_TIMEOUT_MS
-        applyEngineFor(start)
         bindQueue(start)
-        preparePlayback(start)
-        warmHevcRouting(start)
+        startPlaybackAt(start)
 
         setContent {
             val settings by app.settings.state.collectAsStateWithLifecycle()
@@ -422,13 +423,13 @@ class PlayerActivity : ComponentActivity() {
     private fun buildPlayer() {
         val settings = app.settings.state.value
         buildPlayer(softwareFirst = settings.decoder == DecoderMode.SW)
-        ui.engineLabel = "ExoPlayer"
-        // Only spin up LibVLC when the queue actually contains something it is needed for.
-        // probeProfile=false here: the queue can be long and this runs before the UI is up, so
-        // only the cheap checks (extension, MIME, no-hevc-decoder) decide whether LibVLC is
-        // needed at all. Per-file header probes happen when the file is actually opened.
-        if (uris.indices.any { routeToVlc(it, probeProfile = false) }) ensureVlc()
+        ui.engineLabel = exoLabel()
+        // LibVLC is created lazily only when the engine routing actually picks it, so a normal
+        // hardware ExoPlayer file does not pay LibVLC native startup on the main thread.
     }
+
+    /** The label matches the engine that is really built: SW suffix only when softwareFirst. */
+    private fun exoLabel(): String = if (decoderSoftware) "ExoPlayer · SW" else "ExoPlayer"
 
     /**
      * Builds (or rebuilds) the ExoPlayer instance. Software-first mode puts the platform
@@ -581,18 +582,9 @@ class PlayerActivity : ComponentActivity() {
                 videoOutputSeen = true
                 return@postDelayed
             }
-            if (silentFailureTriedFor == index) return@postDelayed
-            silentFailureTriedFor = index
-            vlcTriedFor = index
-            forceVlcIndex = index
-            val position = player.currentPosition.coerceAtLeast(0L)
-            ui.error = null
-            ui.hud = "No picture from this codec · trying VLC engine"
-            ui.hudUntil = System.currentTimeMillis() + 2400
-            if (applyEngineFor(index)) {
-                startVlc(uris[index], app.playback.entryFor(uris[index]), app.settings.state.value)
-                if (position > 0L) vlc?.seekTo(position)
-            }
+            if (            silentFailureTriedFor == index) return@postDelayed
+            val position = if (pendingResumeTarget > 0L) pendingResumeTarget else player.currentPosition.coerceAtLeast(0L)
+            handOffToVlc(index, position, "No picture from this codec · trying VLC engine")
         }, 2600L)
     }
 
@@ -681,6 +673,7 @@ class PlayerActivity : ComponentActivity() {
             trustedDurMs = entry?.durationMs ?: 0L
         )
         engine.setAspect(ui.aspect)
+        ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
         beginLoadWatch(index, ui.engineLabel ?: "LibVLC")
         if (entry != null && ui.duration <= 0L) ui.duration = entry.durationMs
         android.util.Log.i(
@@ -784,17 +777,10 @@ class PlayerActivity : ComponentActivity() {
         }
 
         if (!vlcActive) {
-            if (ensureVlc() != null) {
-                vlcTriedFor = index
-                forceVlcIndex = index
-                ui.hud = "Nothing after ${seconds}s · trying the VLC engine"
-                ui.hudUntil = System.currentTimeMillis() + 2600
-                if (applyEngineFor(index)) {
-                    startVlc(uris[index], app.playback.entryFor(uris[index]), app.settings.state.value)
-                    return
-                }
-            }
-            if (!decoderSoftware) {
+            val at = if (pendingResumeTarget > 0L) pendingResumeTarget
+                else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
+            if (handOffToVlc(index, at, "Nothing after ${seconds}s · trying the VLC engine", elapsedMs = seconds * 1000L)) return
+            if (!decoderSoftware && canSoftwareDecode(index)) {
                 swTriedFor = index
                 ui.hud = "Nothing after ${seconds}s · retrying with software decoders"
                 ui.hudUntil = System.currentTimeMillis() + 2600
@@ -842,17 +828,8 @@ class PlayerActivity : ComponentActivity() {
         stallTriedFor = index
         stallSince = 0L
         android.util.Log.w("PlayerActivity", "playback stalled at ${position}ms on $index (vlc=$vlcActive)")
-        if (!vlcActive && vlcTriedFor != index && ensureVlc() != null) {
-            vlcTriedFor = index
-            forceVlcIndex = index
-            ui.hud = "Playback stalled · trying the VLC engine"
-            ui.hudUntil = System.currentTimeMillis() + 2600
-            if (applyEngineFor(index)) {
-                val at = position
-                startVlc(uris[index], null, app.settings.state.value)
-                if (at > 0L) vlc?.seekTo(at)
-                return
-            }
+        if (!vlcActive && vlcTriedFor != index) {
+            if (handOffToVlc(index, position, "Playback stalled · trying the VLC engine")) return
         }
         ui.isBuffering = false
         ui.controlsVisible = true
@@ -910,7 +887,11 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun autoRepair(error: PlaybackException): Boolean {
         val index = ui.index
-        if (swTriedFor != index) {
+        val hevcFile = isHevc(index)
+        // HEVC: LibVLC is tried first. ExoPlayer's platform software decoder is a dead end for
+        // 10-bit and too slow for most 8-bit HEVC, so rebuilding ExoPlayer in SW mode only adds
+        // another failed start cycle (the old "ExoPlayer -> ExoPlayer SW -> VLC" delay).
+        if (!hevcFile && swTriedFor != index && canSoftwareDecode(index)) {
             swTriedFor = index
             ui.hud = "Switching to software decoder"
             ui.hudUntil = System.currentTimeMillis() + 1800
@@ -920,16 +901,25 @@ class PlayerActivity : ComponentActivity() {
         }
         if (vlcTriedFor != index) {
             vlcTriedFor = index
-            ui.hud = "Switching to VLC engine"
+            val at = if (pendingResumeTarget > 0L) pendingResumeTarget
+                else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
+            if (handOffToVlc(index, at, "Switching to VLC engine")) return true
+        }
+        if (hevcFile && swTriedFor != index && !decoderSoftware && canSoftwareDecode(index)) {
+            swTriedFor = index
+            ui.hud = "Switching to software decoder"
             ui.hudUntil = System.currentTimeMillis() + 1800
             ui.error = null
-            forceVlcIndex = index
-            if (applyEngineFor(index)) {
-                startVlc(uris[index], app.playback.entryFor(uris[index]), app.settings.state.value)
-                return true
-            }
+            rebuildPlayer(softwareFirst = true)
+            return true
         }
         return false
+    }
+
+    /** True when ExoPlayer has a software decoder on this phone that can cover the file. */
+    private fun canSoftwareDecode(index: Int): Boolean {
+        if (!isHevc(index)) return true
+        return PlayerController.exoSoftwareMayDecodeHevc(CodecSupport.cachedHevc(), hevcFileInfo(index))
     }
 
     /**
@@ -943,7 +933,10 @@ class PlayerActivity : ComponentActivity() {
 
     private fun rebuildPlayerNow(softwareFirst: Boolean) {
         val index = ui.index.coerceIn(0, uris.lastIndex)
-        val position = if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else pendingResumeTarget
+        val position = maxOf(
+            if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L,
+            pendingResumeTarget
+        )
         ui.error = null
         ui.isBuffering = true
         playerView?.player = null
@@ -964,7 +957,7 @@ class PlayerActivity : ComponentActivity() {
             pendingReadySeekMs = 0L
             player.playWhenReady = true
         }
-        ui.engineLabel = if (softwareFirst) "ExoPlayer · SW" else "ExoPlayer"
+        ui.engineLabel = exoLabel()
         armVideoWatchdog(index)
         beginLoadWatch(index, ui.engineLabel)
     }
@@ -986,44 +979,28 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun hevcFileInfo(index: Int): CodecSupport.HevcFileInfo? {
         val uriKey = uris.getOrNull(index) ?: return null
-        return hevcFileCache[uriKey]
+        return hevcFileCache[uriKey]?.info
     }
 
     /** Runs on an IO thread. Stores null too so a file is never probed twice. */
     private fun probeHevcFile(index: Int): CodecSupport.HevcFileInfo? {
         val uriKey = uris.getOrNull(index) ?: return null
-        if (hevcFileCache.containsKey(uriKey)) return hevcFileCache[uriKey]
+        hevcFileCache[uriKey]?.let { return it.info }
         val info = runCatching { CodecSupport.probeHevcFile(this, Uri.parse(uriKey)) }.getOrNull()
-        hevcFileCache[uriKey] = info
+        val existing = hevcFileCache.putIfAbsent(uriKey, HevcProbe(info))
+        val result = existing?.info ?: info
         android.util.Log.i(
             "PlayerActivity",
-            "HEVC header probe ${names.getOrElse(index) { uriKey }}: ${info?.summary() ?: "profile not exposed"}"
+            "HEVC header probe ${names.getOrElse(index) { uriKey }}: ${result?.summary() ?: "profile not exposed"}"
         )
-        return info
+        return result
     }
 
     /**
-     * The file's HEVC profile back, but only when no decoder on this phone advertises it, i.e.
-     * the ExoPlayer attempt is a guaranteed failure. Everything else (unknown profile, 8-bit on
-     * an 8-bit decoder, 10-bit where the software decoder covers it) returns null and is left to
-     * the first-frame guard, so a playable file is never routed away from ExoPlayer for nothing.
+     * Main-thread-safe routing check. It uses only cached capabilities (warmed on IO by
+     * LiquidApp and the pre-start probe), so the engine is picked once, before any prepare().
      */
-    private fun hevcProfileUndecodableByExo(index: Int): CodecSupport.HevcFileInfo? {
-        if (!isHevc(index)) return null
-        val info = hevcFileInfo(index) ?: return null
-        if (!info.isTenBit) return null
-        val support = CodecSupport.cachedHevc() ?: return null
-        if (!support.hopelessForTenBit) return null
-        return info
-    }
-
-    /** Containers Media3/ExoPlayer commonly cannot open on Android; LibVLC handles them. */
-    /**
-     * Cheap, main-thread-safe routing check. Codec discovery and the container probe are done
-     * on IO beforehand ([warmHevcRouting]); until they finish, HEVC files start hardware-first
-     * on ExoPlayer instead of blocking the first frame.
-     */
-    private fun routeToVlc(index: Int, probeProfile: Boolean = false): Boolean {
+    private fun routeToVlc(index: Int): Boolean {
         if (forceVlcIndex == index) return true
         val name = names.getOrElse(index) { uris.getOrElse(index) { "" } }
         val ext = name.substringAfterLast('.', "").lowercase().substringBefore('?')
@@ -1032,19 +1009,15 @@ class PlayerActivity : ComponentActivity() {
         if (mime in VLC_MIME_TYPES) return true
         if (!isHevc(index)) return false
         val support = CodecSupport.cachedHevc()
-        // HEVC with no hardware decoder at all: ExoPlayer is a guaranteed failure.
-        if (support != null && !support.hardwareDecoder) return true
-        // 10-bit HEVC and no decoder on the phone advertises Main10: nothing for ExoPlayer.
-        if (probeProfile) {
-            val undecodable = hevcProfileUndecodableByExo(index)
-            if (undecodable != null && support != null) {
-                android.util.Log.i(
-                    "PlayerActivity",
-                    "routing to LibVLC: ${undecodable.summary()} but phone has ${support.summary()} " +
-                        "(${support.decoderNames.joinToString()}) file=${names.getOrElse(index) { "" }}"
-                )
-                return true
-            }
+        val info = hevcFileInfo(index)
+        if (PlayerController.hevcNeedsVlc(support, info)) {
+            android.util.Log.i(
+                "PlayerActivity",
+                "routing to LibVLC: file=${names.getOrElse(index) { "" }} " +
+                    "track=${info?.summary() ?: "unknown"} phone=${support?.summary() ?: "unknown"} " +
+                    "decoders=${support?.decoderNames?.joinToString() ?: "-"}"
+            )
+            return true
         }
         return false
     }
@@ -1128,8 +1101,9 @@ class PlayerActivity : ComponentActivity() {
                 vlc?.stop()
                 vlcActive = false
                 if (::player.isInitialized) playerView?.player = player
-                ui.engineLabel = "ExoPlayer"
             }
+            // Label follows the ExoPlayer instance that is really built (SW only if softwareFirst).
+            ui.engineLabel = exoLabel()
         }
         return vlcActive
     }
@@ -1203,6 +1177,7 @@ class PlayerActivity : ComponentActivity() {
             trustedDurMs = entry?.durationMs ?: 0L
         )
         engine.setAspect(ui.aspect)
+        ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
         beginLoadWatch(ui.index, ui.engineLabel ?: "LibVLC")
         if (entry != null && ui.duration <= 0L) ui.duration = entry.durationMs
     }
@@ -1226,7 +1201,7 @@ class PlayerActivity : ComponentActivity() {
             if (player.mediaItemCount == 0) bindQueue(index)
             player.prepare()
             player.playWhenReady = true
-            beginLoadWatch(index, ui.engineLabel ?: "ExoPlayer")
+            beginLoadWatch(index, ui.engineLabel ?: exoLabel())
         }
     }
 
@@ -1352,9 +1327,10 @@ class PlayerActivity : ComponentActivity() {
             app.playback.clearPosition(uriKey)
             allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
         }
+        if (player.mediaItemCount == 0 || player.currentMediaItemIndex != start) bindQueue(start)
         val decision = PlayerController.decideResume(entry, s.resumeMode, startFromZero)
         player.prepare()
-        beginLoadWatch(start, ui.engineLabel ?: "ExoPlayer")
+        beginLoadWatch(start, exoLabel())
         when (decision.action) {
             ResumeAction.START -> {
                 pendingReadySeekMs = 0L
@@ -1391,49 +1367,59 @@ class PlayerActivity : ComponentActivity() {
         pendingReadySeekMs = 0L
         val safe = target.coerceIn(0L, dur)
         allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+        android.util.Log.i("PlayerActivity", "resume seek applied after READY: ${safe}ms dur=${dur}ms")
         player.seekTo(safe)
         ui.position = safe
         player.playWhenReady = true
     }
 
     /**
-     * Background HEVC warm-up. MediaCodecList and the container header probe run on IO, never
-     * on the main thread, so the first frame is not delayed by codec discovery. If the file is
-     * 10-bit HEVC and no decoder on this phone covers it, the file moves to LibVLC while the
-     * ExoPlayer attempt has not produced a picture yet.
+     * Single entry point for opening a queue item. The engine is chosen BEFORE either engine is
+     * prepared, so the file never starts on ExoPlayer just to be torn down and restarted on
+     * ExoPlayer SW or LibVLC.
+     *
+     * - non-HEVC files and HEVC files whose header was already probed start immediately;
+     * - HEVC files with an unknown profile get one header probe on IO (cached per file), then
+     *   the selected engine starts once. The UI shows a neutral "Checking media" state meanwhile.
      */
-    private fun warmHevcRouting(index: Int) {
+    private fun startPlaybackAt(index: Int) {
         if (index !in uris.indices) return
         val uriKey = uris[index]
-        lifecycleScope.launch(Dispatchers.IO) {
-            val support = runCatching { CodecSupport.hevc() }.getOrNull() ?: return@launch
-            if (!isHevc(index)) return@launch
-            probeHevcFile(index)
-            val mustRoute = routeToVlc(index, probeProfile = true)
-            if (!mustRoute) return@launch
-            withContext(Dispatchers.Main) {
-                if (isFinishing || isDestroyed || vlcActive) return@withContext
-                if (ui.index != index || firstFrameSeen || ui.error != null) return@withContext
-                val key = uris.getOrNull(index) ?: return@withContext
-                val entry = app.playback.entryFor(key)
-                val at = when {
-                    ui.resumeEntry != null -> ui.resumeEntry?.positionMs ?: 0L
-                    pendingResumeTarget > 0L -> pendingResumeTarget
-                    else -> 0L
-                }
-                val info = hevcFileInfo(index)
-                val label = when {
-                    info?.isTenBit == true && !support.hardwareMain10 -> "10-bit HEVC · VLC engine"
-                    !support.hardwareDecoder -> "HEVC has no hardware decoder · VLC engine"
-                    else -> "HEVC: routing to VLC engine"
-                }
-                ui.hud = label
-                ui.hudUntil = System.currentTimeMillis() + 2400
-                if (applyEngineFor(index)) {
-                    startVlc(key, entry, app.settings.state.value)
-                    if (at > 0L && entry == null) vlc?.seekTo(at)
-                }
+        val gen = ++startGeneration
+        val codecReady = CodecSupport.cachedHevc() != null
+        val probed = hevcFileCache.containsKey(uriKey)
+        if (!isHevc(index) || (probed && codecReady)) {
+            beginSelectedEngine(index, gen)
+            return
+        }
+        ui.isBuffering = true
+        ui.loadStage = "Checking media"
+        ui.loadSince = System.currentTimeMillis()
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { CodecSupport.hevc() }
+                probeHevcFile(index)
             }
+            if (gen != startGeneration || isFinishing || isDestroyed) return@launch
+            beginSelectedEngine(index, gen)
+        }
+    }
+
+    /** Applies the one cached engine decision, then prepares that engine a single time. */
+    private fun beginSelectedEngine(index: Int, gen: Int) {
+        if (gen != startGeneration || isFinishing || isDestroyed) return
+        if (index !in uris.indices) return
+        applyEngineFor(index)
+        val info = hevcFileInfo(index)
+        android.util.Log.i(
+            "PlayerActivity",
+            "engine selected: ${if (vlcActive) "LibVLC" else exoLabel()} hevc=${isHevc(index)} " +
+                "track=${info?.summary() ?: "-"} file=${names.getOrElse(index) { uris[index] }}"
+        )
+        if (vlcActive) {
+            startVlc(uris[index], app.playback.entryFor(uris[index]), app.settings.state.value)
+        } else {
+            preparePlayback(index)
         }
     }
 
@@ -1478,21 +1464,9 @@ class PlayerActivity : ComponentActivity() {
         ui.folder = folders.getOrElse(index) { "" }
         ui.duration = entry?.durationMs ?: 0L
         ui.position = 0L
-        applyEngineFor(index)
-        if (vlcActive) {
-            vlc?.setAspect(ui.aspect)
-            startVlc(uris[index], entry, app.settings.state.value)
-        } else {
-            // The ExoPlayer queue may never have been bound when the session started on LibVLC.
-            if (player.mediaItemCount == 0) bindQueue(index)
-            if (player.currentMediaItemIndex != index) player.seekTo(index, 0L)
-            player.seekTo(0L)
-            player.setPlaybackSpeed(ui.speed)
-            player.prepare()
-            player.playWhenReady = true
-            armVideoWatchdog(index)
-            beginLoadWatch(index, ui.engineLabel ?: "ExoPlayer")
-        }
+        bindQueue(index)
+        if (vlcActive) vlc?.setAspect(ui.aspect)
+        startPlaybackAt(index)
         if (keepAwake && !ui.locked) ui.controlsVisible = false
         ui.hideAt = System.currentTimeMillis() + CONTROLS_TIMEOUT_MS
     }
@@ -1904,7 +1878,7 @@ class PlayerActivity : ComponentActivity() {
         } else ""
         val decoders = if (s.decoderNames.isEmpty()) "" else " Decoders: ${s.decoderNames.joinToString(", ")}."
         // Cache only: describeError runs on the main thread and must not open the container.
-        val track = hevcFileCache[uris.getOrNull(ui.index)]?.let { " File track: ${it.summary()}." } ?: ""
+        val track = hevcFileInfo(ui.index)?.let { " File track: ${it.summary()}." } ?: ""
         return "HEVC${if (res.isEmpty()) "" else " $res"}: $capability.$slow$decoders$track "
     }
 
@@ -1969,7 +1943,9 @@ class PlayerActivity : ComponentActivity() {
             seekNow(positionNow() + deltaMs)
             val secs = (deltaMs / 1000).toInt()
             ui.hud = if (secs >= 0) "+${secs}s" else "${secs}s"
-            ui.hudUntil = System.currentTimeMillis() + 700
+            // Set after the text: the hud setter resets non-level readouts to TEXT.
+            ui.hudKind = HudKind.SEEK
+            ui.hudUntil = System.currentTimeMillis() + 650
             ui.hideAt = System.currentTimeMillis() + CONTROLS_TIMEOUT_MS
         },
         setSpeed = { value ->
@@ -2054,7 +2030,7 @@ class PlayerActivity : ComponentActivity() {
             // reload that started the file again from 0, which is the "waits, then plays from
             // the beginning" behaviour.
             if (ui.error == null && !engineHasOutput()) {
-                beginLoadWatch(ui.index, if (vlcActive) "LibVLC" else "ExoPlayer")
+                beginLoadWatch(ui.index, if (vlcActive) ui.engineLabel ?: "LibVLC" else exoLabel())
             } else {
                 clearLoadWatch()
             }

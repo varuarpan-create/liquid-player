@@ -56,12 +56,13 @@ app/src/main/java/com/liquidplayer/app/
 
 ## Notes and limits
 
-- Version 2.0, versionCode 11. Playback repair chain when a decode error happens
+- Version 2.0, versionCode 14. Playback repair chain when a decode error happens
   (ERROR_CODE_DECODING_FAILED / DECODER_INIT_FAILED / DECODER_QUERY_FAILED / broken container):
-  1. the file is replayed with the software decoders (c2.android.*, omx.google.*) placed first while
-     hardware decoders stay in the list,
-  2. if that fails too, the file is handed to the built-in LibVLC engine (hardware first, then LibVLC's
-     own software decoders automatically).
+  1. non-HEVC files are replayed with the software decoders (c2.android.*, omx.google.*) placed first
+     while hardware decoders stay in the list,
+  2. if that fails too (or at once for HEVC, which is routed from cached capability probes), the file
+     is handed to the built-in LibVLC engine (hardware first, then LibVLC's own software decoders
+     automatically).
   The error card only appears when both stages already failed, so Retry is not the first answer.
 - The error card now also offers "Software decoder" and "Try VLC engine" as explicit actions, and the
   message names the codec and mime type that failed, for example "(c2.qti.hevc.decoder) · video/hevc".

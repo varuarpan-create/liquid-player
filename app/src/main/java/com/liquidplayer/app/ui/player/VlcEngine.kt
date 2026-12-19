@@ -38,6 +38,12 @@ class VlcEngine(context: Context) {
         private const val TAG = "VlcEngine"
         /** How long libvlc may take to open a (possibly 4K HEVC) input before the first seek. */
         private const val OPEN_GRACE_MS = 1500L
+        /**
+         * When the file was opened with :start-time, libvlc's demuxer already seeks there.
+         * Wait this long for it to land before issuing setTime(), which would be a second
+         * seek and a re-buffer cycle.
+         */
+        private const val START_TIME_GRACE_MS = 3000L
         /** A seek counts as landed when the clock is this close to the target. */
         private const val SEEK_TOLERANCE_MS = 4000L
         /** Real setTime() attempts for one resume point, spaced out so the demuxer can catch up. */
@@ -100,6 +106,8 @@ class VlcEngine(context: Context) {
     private var pendingSeekArmedAt = 0L
     /** True once the single wait for the demuxer to open has been used for this seek. */
     private var openGraceUsed = false
+    /** True when the current media was opened with :start-time (resume point in demuxer). */
+    private var startTimeHintUsed = false
     private val pendingSeekTask = Runnable { applyPendingSeek() }
 
     /** True when this engine is currently driving libvlc's software decoders. */
@@ -153,8 +161,9 @@ class VlcEngine(context: Context) {
         if (!softwareDecoding && autoSwRetryArmed && uri != null) {
             autoSwRetryArmed = false
             Log.w(TAG, "hardware decode failed, retrying $uri with software decoding")
-            onStateChanged?.invoke()
             load(uri, lastStartMs, lastSpeed, true, lastSubtitles, lastAutoplay)
+            // softwareDecoding is now true: let the UI show the SW label immediately.
+            onStateChanged?.invoke()
             return
         }
         onError?.invoke(
@@ -208,6 +217,7 @@ class VlcEngine(context: Context) {
         if (currentUri != uri) resumeReloads = 0
         currentUri = uri
         lastStartMs = startMs.coerceAtLeast(0L)
+        startTimeHintUsed = lastStartMs > 1000L
         lastTrustedDurMs = trustedDurMs.coerceAtLeast(0L)
         lastSpeed = speed.coerceIn(0.25f, 4f)
         lastSubtitles = subtitlesEnabled
@@ -230,7 +240,7 @@ class VlcEngine(context: Context) {
             runCatching { media.addOption(":avcodec-hw=any") }
         }
         runCatching { media.addOption(":no-sub-autodetect-file") }
-        if (lastStartMs > 1000L) {
+        if (startTimeHintUsed) {
             runCatching { media.addOption(":start-time=${lastStartMs / 1000.0}") }
         }
         mediaPlayer.setMedia(media)
@@ -284,12 +294,14 @@ class VlcEngine(context: Context) {
 
     fun seekTo(ms: Long) {
         if (released) return
+        startTimeHintUsed = false
         armPendingSeek(ms)
     }
 
     /** Resume a paused file at [ms] and start playing it. */
     fun resumeAt(ms: Long) {
         if (released) return
+        startTimeHintUsed = false
         armPendingSeek(ms)
         lastAutoplay = true
         runCatching { mediaPlayer.play() }
@@ -324,12 +336,15 @@ class VlcEngine(context: Context) {
         val target = pendingSeekMs
         if (positionMs() >= target - SEEK_TOLERANCE_MS) {
             // Only now, with the clock actually at the target, is the pending seek dropped.
+            Log.i(TAG, "resume position reached: pos=${positionMs()}ms target=${target}ms")
             pendingSeekMs = 0L
             resumeReloads = 0
+            startTimeHintUsed = false
             return
         }
         if (pendingSeekArmedAt == 0L) pendingSeekArmedAt = System.currentTimeMillis()
-        if (System.currentTimeMillis() - pendingSeekArmedAt > SEEK_TOTAL_BUDGET_MS) {
+        val elapsed = System.currentTimeMillis() - pendingSeekArmedAt
+        if (elapsed > SEEK_TOTAL_BUDGET_MS) {
             abandonPendingSeek(target)
             return
         }
@@ -338,10 +353,16 @@ class VlcEngine(context: Context) {
         if (lengthMs() <= 0L) {
             if (!openGraceUsed) {
                 openGraceUsed = true
-                schedulePendingSeek(OPEN_GRACE_MS)
+                schedulePendingSeek(if (startTimeHintUsed) START_TIME_GRACE_MS else OPEN_GRACE_MS)
             } else {
                 schedulePendingSeek(SEEK_RETRY_MS)
             }
+            return
+        }
+        // Opened with :start-time: let the demuxer land on the saved point before calling
+        // setTime(). Calling it early causes a second seek and a visible re-buffer.
+        if (startTimeHintUsed && pendingSeekTries == 0 && elapsed < START_TIME_GRACE_MS) {
+            schedulePendingSeek((START_TIME_GRACE_MS - elapsed).coerceAtLeast(250L))
             return
         }
         if (pendingSeekTries >= MAX_SEEK_ATTEMPTS) {
