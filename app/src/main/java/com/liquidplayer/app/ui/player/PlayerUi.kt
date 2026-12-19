@@ -12,6 +12,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -804,6 +806,8 @@ private fun GestureHud(ui: PlayerUiState) {
         label = "gestureLevel"
     )
 
+    // Transparent positioning container only: it draws no scrim and consumes no touches, so the
+    // video stays fully visible while the gesture readout is on screen.
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         AnimatedVisibility(
             visible = hud != null,
@@ -812,56 +816,76 @@ private fun GestureHud(ui: PlayerUiState) {
                 slideInVertically(animationSpec = crispSpring()) { -it / 8 },
             exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.94f, animationSpec = tween(160))
         ) {
+            // Compact pill that sizes to its content only (wrapContentSize), so it never expands
+            // into a full-screen box. Top offset keeps it clear of the title / top controls.
             Box(
                 Modifier
+                    .wrapContentSize()
                     .safeTopInset()
-                    .padding(top = 14.dp)
+                    .padding(top = if (ui.controlsVisible) 60.dp else 14.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite }
-            ) {
-                GlassCard(
-                    shape = RoundedCornerShape(if (levelKind) 18.dp else 24.dp),
-                    contentPadding = 12.dp
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            when (displayKind) {
-                                HudKind.BRIGHTNESS -> Icons.Rounded.Brightness6
-                                HudKind.VOLUME -> Icons.Rounded.VolumeUp
-                                HudKind.SEEK -> if (displayHud?.startsWith("+") == true) Icons.Rounded.FastForward else Icons.Rounded.FastRewind
-                                HudKind.TEXT -> Icons.Rounded.Info
-                            },
-                            contentDescription = null,
-                            tint = accent.primary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                displayHud.orEmpty(),
-                                color = if (seekKind) accent.primary else TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = if (seekKind) FontWeight.SemiBold else FontWeight.Normal
+                    .clip(RoundedCornerShape(if (levelKind) 16.dp else 20.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.14f),
+                                Color.White.copy(alpha = 0.06f),
+                                accent.primary.copy(alpha = 0.05f)
                             )
-                            if (levelKind) {
-                                Spacer(Modifier.height(6.dp))
+                        )
+                    )
+                    .border(
+                        1.dp,
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.30f),
+                                Color.White.copy(alpha = 0.08f),
+                                accent.primary.copy(alpha = 0.16f)
+                            )
+                        ),
+                        RoundedCornerShape(if (levelKind) 16.dp else 20.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        when (displayKind) {
+                            HudKind.BRIGHTNESS -> Icons.Rounded.Brightness6
+                            HudKind.VOLUME -> Icons.Rounded.VolumeUp
+                            HudKind.SEEK -> if (displayHud?.startsWith("+") == true) Icons.Rounded.FastForward else Icons.Rounded.FastRewind
+                            HudKind.TEXT -> Icons.Rounded.Info
+                        },
+                        contentDescription = null,
+                        tint = accent.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            displayHud.orEmpty(),
+                            color = if (seekKind) accent.primary else TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (seekKind) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                        if (levelKind) {
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                Modifier
+                                    .width(116.dp)
+                                    .height(4.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.16f))
+                            ) {
                                 Box(
                                     Modifier
-                                        .width(116.dp)
-                                        .height(4.dp)
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            scaleX = level
+                                            transformOrigin = TransformOrigin(0f, 0.5f)
+                                        }
                                         .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.16f))
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .fillMaxSize()
-                                            .graphicsLayer {
-                                                scaleX = level
-                                                transformOrigin = TransformOrigin(0f, 0.5f)
-                                            }
-                                            .clip(CircleShape)
-                                            .background(accent.primary)
-                                    )
-                                }
+                                        .background(accent.primary)
+                                )
                             }
                         }
                     }

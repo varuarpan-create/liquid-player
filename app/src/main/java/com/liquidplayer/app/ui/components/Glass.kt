@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -189,7 +190,7 @@ fun GlassCard(
                 shape = shape
             )
     ) {
-        Box(Modifier.fillMaxSize().padding(contentPadding), content = content)
+        Box(Modifier.wrapContentSize().padding(contentPadding), content = content)
     }
 }
 
