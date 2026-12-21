@@ -11,6 +11,7 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
+import org.videolan.libvlc.interfaces.IMedia
 
 /**
  * Fallback playback engine built on LibVLC.
@@ -29,8 +30,9 @@ import org.videolan.libvlc.util.VLCVideoLayout
  *  - Views are attached only once the VLCVideoLayout is really in a window; attaching a
  *    surface that has no window leaves libvlc without a video output (black screen, audio
  *    only) until the next reload.
- *  - LibVLC always decodes in software. Hardware decoding is disabled for every media,
- *    so startup never waits on a hardware decoder attempt or a hardware-to-software retry.
+ *  - Hardware decoding is tried first when the caller allows it (softwareDecode == false), and
+ *    automatically falls back once to software at the current position on EncounteredError.
+ *    When softwareDecode == true the hardware decoder is disabled up front.
  */
 class VlcEngine(context: Context) {
 
@@ -91,6 +93,11 @@ class VlcEngine(context: Context) {
     private var lastSpeed = 1f
     private var lastSubtitles = true
     private var lastAutoplay = true
+    private var lastSoftwareDecode = false
+    private var lastExternalSubtitle: Uri? = null
+    private var lastSubtitleDelaySec = 0f
+    /** Hardware decoding is attempted once per open; after that it stays in software mode. */
+    private var hwFallbackUsed = false
 
     /**
      * A start / seek position that still has to be delivered to libvlc. libvlc silently drops
@@ -151,8 +158,34 @@ class VlcEngine(context: Context) {
             }
     }
 
-    /** LibVLC is already in software mode, so an error is final and goes straight to the UI. */
+    /**
+     * Hardware decoding error: retry once in software mode at the current position before
+     * reporting a final error. Software mode errors are final and go straight to the UI.
+     */
     private fun handleEncounteredError() {
+        if (!softwareDecoding && !hwFallbackUsed) {
+            hwFallbackUsed = true
+            val uri = currentUri
+            if (uri != null) {
+                val live = positionMs()
+                val at = if (live > 1000L) live else maxOf(lastStartMs, pendingSeekMs)
+                Log.w(TAG, "hardware decode failed, falling back to software at ${at}ms")
+                onStateChanged?.invoke()
+                load(
+                    uri = uri,
+                    startMs = at,
+                    speed = lastSpeed,
+                    softwareDecode = true,
+                    subtitlesEnabled = lastSubtitles,
+                    autoplay = lastAutoplay,
+                    trustedDurMs = lastTrustedDurMs,
+                    externalSubtitle = lastExternalSubtitle,
+                    subtitleDelaySec = lastSubtitleDelaySec,
+                    resetHwFallback = false
+                )
+                return
+            }
+        }
         onError?.invoke(
             "LibVLC could not decode this file in software mode. The codec is not supported on this device."
         )
@@ -187,6 +220,23 @@ class VlcEngine(context: Context) {
         return Media(libVlc, uri)
     }
 
+    /** LibVLC needs a real path (or fd): copy a content:// subtitle into the cache dir. */
+    private fun subtitleLocalPath(uri: Uri): String {
+        if (uri.scheme == "file") return uri.path ?: uri.toString()
+        val dir = java.io.File(appContext.cacheDir, "subs").apply { mkdirs() }
+        val name = uri.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            ?: "external.srt"
+        val out = java.io.File(dir, "vlc_${name.hashCode()}_$name")
+        if (!out.exists() || out.length() == 0L) {
+            runCatching {
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    out.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+        return out.absolutePath
+    }
+
     fun load(
         uri: Uri,
         startMs: Long,
@@ -194,10 +244,17 @@ class VlcEngine(context: Context) {
         softwareDecode: Boolean,
         subtitlesEnabled: Boolean,
         autoplay: Boolean,
-        trustedDurMs: Long = 0L
+        trustedDurMs: Long = 0L,
+        externalSubtitle: Uri? = null,
+        subtitleDelaySec: Float = 0f,
+        resetHwFallback: Boolean = true
     ) {
         if (released) return
-        if (currentUri != uri) resumeReloads = 0
+        if (currentUri != uri) {
+            resumeReloads = 0
+            hwFallbackUsed = false
+        }
+        if (resetHwFallback) hwFallbackUsed = false
         currentUri = uri
         lastStartMs = startMs.coerceAtLeast(0L)
         startTimeHintUsed = lastStartMs > 1000L
@@ -205,8 +262,10 @@ class VlcEngine(context: Context) {
         lastSpeed = speed.coerceIn(0.25f, 4f)
         lastSubtitles = subtitlesEnabled
         lastAutoplay = autoplay
-        // Software decoding always, regardless of the caller's request.
-        softwareDecoding = true
+        lastSoftwareDecode = softwareDecode || hwFallbackUsed
+        lastExternalSubtitle = externalSubtitle
+        lastSubtitleDelaySec = subtitleDelaySec.coerceIn(-5f, 5f)
+        softwareDecoding = lastSoftwareDecode
 
         runCatching { mediaPlayer.stop() }
         val media = runCatching { buildMedia(uri) }.getOrElse { error ->
@@ -214,9 +273,23 @@ class VlcEngine(context: Context) {
             onError?.invoke("LibVLC could not open this file (${error.javaClass.simpleName}).")
             return
         }
-        runCatching { media.setHWDecoderEnabled(false, false) }
-        runCatching { media.addOption(":avcodec-hw=none") }
+        if (softwareDecoding) {
+            runCatching { media.setHWDecoderEnabled(false, false) }
+            runCatching { media.addOption(":avcodec-hw=none") }
+        } else {
+            // Respect the caller: try hardware first. handleEncounteredError() falls back once.
+            runCatching { media.setHWDecoderEnabled(true, false) }
+        }
         runCatching { media.addOption(":no-sub-autodetect-file") }
+        if (lastSubtitleDelaySec != 0f) {
+            runCatching { media.addOption(":sub-delay=${lastSubtitleDelaySec}") }
+        }
+        lastExternalSubtitle?.let { sub ->
+            runCatching {
+                val path = subtitleLocalPath(sub)
+                media.addSlave(IMedia.Slave(IMedia.Slave.Type.Subtitle, 4, path))
+            }.onFailure { Log.w(TAG, "addSlave failed for $sub", it) }
+        }
         if (startTimeHintUsed) {
             runCatching { media.addOption(":start-time=${lastStartMs / 1000.0}") }
         }
@@ -239,7 +312,36 @@ class VlcEngine(context: Context) {
 
     fun reload(software: Boolean? = null) {
         val uri = currentUri ?: return
-        load(uri, lastStartMs, lastSpeed, software ?: softwareDecoding, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+        load(
+            uri, lastStartMs, lastSpeed, software ?: lastSoftwareDecode, lastSubtitles, lastAutoplay,
+            lastTrustedDurMs, lastExternalSubtitle, lastSubtitleDelaySec,
+            resetHwFallback = true
+        )
+    }
+
+    /** Sets the external subtitle file and reloads the current media at the same position. */
+    fun setExternalSubtitle(sub: Uri?) {
+        lastExternalSubtitle = sub
+        val uri = currentUri ?: return
+        val live = positionMs()
+        val at = if (live > 1000L) live else lastStartMs
+        load(
+            uri, at, lastSpeed, lastSoftwareDecode, lastSubtitles, lastAutoplay, lastTrustedDurMs,
+            lastExternalSubtitle, lastSubtitleDelaySec, resetHwFallback = false
+        )
+    }
+
+    /** Applies a subtitle delay in seconds (-5..+5) and reloads at the current position. */
+    fun setSubtitleDelay(seconds: Float) {
+        lastSubtitleDelaySec = seconds.coerceIn(-5f, 5f)
+        val uri = currentUri ?: return
+        if (lastExternalSubtitle == null) return
+        val live = positionMs()
+        val at = if (live > 1000L) live else lastStartMs
+        load(
+            uri, at, lastSpeed, lastSoftwareDecode, lastSubtitles, lastAutoplay, lastTrustedDurMs,
+            lastExternalSubtitle, lastSubtitleDelaySec, resetHwFallback = false
+        )
     }
 
     /** Forces software decoding for the current file (used when hardware decode failed). */
@@ -249,7 +351,10 @@ class VlcEngine(context: Context) {
         // reports time 0, and reloading from 0 would throw the resume point away.
         val live = positionMs()
         val at = if (live > 1000L) live else lastStartMs
-        load(uri, at, lastSpeed, true, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+        load(
+            uri, at, lastSpeed, true, lastSubtitles, lastAutoplay, lastTrustedDurMs,
+            lastExternalSubtitle, lastSubtitleDelaySec, resetHwFallback = true
+        )
     }
 
     fun play() {
@@ -361,7 +466,10 @@ class VlcEngine(context: Context) {
         if (target <= 0L || resumeReloads > 0) return
         val uri = currentUri ?: return
         resumeReloads++
-        load(uri, target, lastSpeed, softwareDecoding, lastSubtitles, lastAutoplay, lastTrustedDurMs)
+        load(
+            uri, target, lastSpeed, lastSoftwareDecode, lastSubtitles, lastAutoplay,
+            lastTrustedDurMs, lastExternalSubtitle, lastSubtitleDelaySec, resetHwFallback = false
+        )
     }
 
     private fun schedulePendingSeek(delayMs: Long) {

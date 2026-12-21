@@ -14,6 +14,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -61,6 +63,9 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Brightness6
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
@@ -119,7 +124,7 @@ private const val HORIZONTAL_SWING_SECONDS = 90f
 /** Never drag the window to pure black: it reads as a frozen player. */
 private const val MIN_PLAYER_BRIGHTNESS = 0.02f
 
-enum class PlayerPanel { NONE, SPEED, ASPECT, TRACKS }
+enum class PlayerPanel { NONE, SPEED, ASPECT, TRACKS, AUDIO, TOOLS }
 
 data class TrackOption(val id: String, val label: String, val selected: Boolean)
 
@@ -179,6 +184,18 @@ class PlayerUiState {
     var audioTracks: List<TrackOption> by mutableStateOf(emptyList())
     var textTracks: List<TrackOption> by mutableStateOf(emptyList())
     var subtitlesEnabled by mutableStateOf(true)
+    var subtitleSizeIndex by mutableStateOf(1)
+    var subtitleDelaySec by mutableStateOf(0f)
+    var externalSubtitleName by mutableStateOf<String?>(null)
+    var boostPercent by mutableStateOf(100)
+    var eqPreset by mutableStateOf("Normal")
+    var eqLevels by mutableStateOf(listOf(0f, 0f, 0f, 0f, 0f))
+    /** Human readable sleep timer status ("14:32 left" or "End of video"), null when off. */
+    var sleepTimerLabel by mutableStateOf<String?>(null)
+    var sleepTimerEndOfVideo by mutableStateOf(false)
+    var abA by mutableStateOf<Long?>(null)
+    var abB by mutableStateOf<Long?>(null)
+    var abLoop by mutableStateOf(false)
 }
 
 class PlayerActions(
@@ -209,7 +226,21 @@ class PlayerActions(
     val tryVlc: () -> Unit,
     val useSoftware: () -> Unit,
     val resumeEntry: (PlaybackEntry) -> Unit,
-    val restartEntry: () -> Unit
+    val restartEntry: () -> Unit,
+    val addSubtitle: () -> Unit,
+    val setSubtitleDelay: (Float) -> Unit,
+    val setSubtitleSize: (Int) -> Unit,
+    val setBoost: (Int) -> Unit,
+    val setEqPreset: (String) -> Unit,
+    val setEqBand: (Int, Float) -> Unit,
+    val setSleepTimer: (Int) -> Unit,
+    val setSleepEndOfVideo: () -> Unit,
+    val clearSleepTimer: () -> Unit,
+    val setAbA: () -> Unit,
+    val setAbB: () -> Unit,
+    val toggleAbLoop: () -> Unit,
+    val clearAb: () -> Unit,
+    val screenshot: () -> Unit
 )
 
 @Composable
@@ -283,6 +314,7 @@ fun BoxScope.PlayerOverlay(
                 ui.locked,
                 settings.volumeGesture,
                 settings.brightnessGesture,
+                settings.swapGestureSides,
                 settings.seekSeconds,
                 ui.duration
             ) {
@@ -290,8 +322,8 @@ fun BoxScope.PlayerOverlay(
                 // One detector for every drag on the surface. Taps and the long press speed boost
                 // live in the tap detector above; anything that leaves the touch slop lands here,
                 // and the first axis past the slop owns the rest of the gesture:
-                //   vertical, left half  -> media volume
-                //   vertical, right half -> screen brightness
+                //   vertical, left half  -> media volume (or brightness when sides are swapped)
+                //   vertical, right half -> screen brightness (or volume when sides are swapped)
                 //   horizontal           -> seek
                 //   two fingers          -> zoom
                 // A diagonal swipe therefore cannot seek *and* change a level at the same time,
@@ -332,9 +364,11 @@ fun BoxScope.PlayerOverlay(
                         if (mode == SurfaceGesture.NONE) {
                             if (abs(totalDx) <= slop && abs(totalDy) <= slop) continue
                             val vertical = abs(totalDy) > abs(totalDx)
+                            // Swap setting: left = brightness, right = volume when enabled.
+                            val volumeSide = if (settings.swapGestureSides) !leftSide else leftSide
                             mode = when {
-                                vertical && leftSide && settings.volumeGesture -> SurfaceGesture.VOLUME
-                                vertical && !leftSide && settings.brightnessGesture -> SurfaceGesture.BRIGHTNESS
+                                vertical && volumeSide && settings.volumeGesture -> SurfaceGesture.VOLUME
+                                vertical && !volumeSide && settings.brightnessGesture -> SurfaceGesture.BRIGHTNESS
                                 vertical -> SurfaceGesture.IGNORE
                                 else -> SurfaceGesture.SEEK
                             }
@@ -690,7 +724,7 @@ fun BoxScope.PlayerOverlay(
                 }
 
                 Row(
-                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    Modifier.fillMaxWidth().padding(top = 2.dp).horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -725,6 +759,29 @@ fun BoxScope.PlayerOverlay(
                                 fontWeight = FontWeight.Medium
                             )
                         }
+                    }
+                    GlassPill(onClick = {
+                        ui.panel = if (ui.panel == PlayerPanel.AUDIO) PlayerPanel.NONE else PlayerPanel.AUDIO
+                        actions.showControls()
+                    }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.GraphicEq, null, tint = TextPrimary, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Audio", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    GlassPill(onClick = {
+                        ui.panel = if (ui.panel == PlayerPanel.TOOLS) PlayerPanel.NONE else PlayerPanel.TOOLS
+                        actions.showControls()
+                    }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Timer, null, tint = TextPrimary, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Tools", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    GlassPill(onClick = { actions.screenshot() }) {
+                        Icon(Icons.Rounded.CameraAlt, null, tint = TextPrimary, modifier = Modifier.size(15.dp))
                     }
                     GlassPill(onClick = { actions.rotate() }) {
                         Icon(Icons.Rounded.ScreenRotation, null, tint = TextPrimary, modifier = Modifier.size(15.dp))

@@ -1,8 +1,27 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// Signing credentials come from local.properties (untracked) or environment variables.
+// Nothing secret is stored in this tracked Gradle file.
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) runCatching { f.inputStream().use { load(it) } }
+}
+fun signingValue(propName: String, envName: String): String? =
+    localProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envName)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("lp.keystore.file", "LP_KEYSTORE_FILE") ?: "keystore/liquidplayer-release.jks"
+val releaseStorePassword = signingValue("lp.store.password", "LP_STORE_PASSWORD")
+val releaseKeyAlias = signingValue("lp.key.alias", "LP_KEY_ALIAS") ?: "liquidplayer"
+val releaseKeyPassword = signingValue("lp.key.password", "LP_KEY_PASSWORD") ?: releaseStorePassword
+val hasReleaseSigning = releaseStorePassword != null &&
+    rootProject.file(releaseStoreFile).exists()
 
 android {
     namespace = "com.liquidplayer.app"
@@ -12,19 +31,20 @@ android {
         applicationId = "com.liquidplayer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 18
-        versionName = "2.0"
+        versionCode = 19
+        versionName = "2.1"
         vectorDrawables { useSupportLibrary = true }
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
         // Fixed release key kept in the repo so every future build installs as an update.
+        // Passwords are supplied through local.properties or LP_* environment variables.
         create("release") {
-            storeFile = rootProject.file("keystore/liquidplayer-release.jks")
-            storePassword = "liquidplayer"
-            keyAlias = "liquidplayer"
-            keyPassword = "liquidplayer"
+            storeFile = rootProject.file(releaseStoreFile)
+            storePassword = releaseStorePassword ?: ""
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword ?: ""
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -33,12 +53,24 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // Safe local fallback: when no signing secrets are available, debug signing keeps
+            // local builds working. CI / release builds set LP_STORE_PASSWORD (or local props).
+            signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
             isMinifyEnabled = false
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
         }
     }
 
@@ -77,9 +109,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    implementation("androidx.media3:media3-exoplayer:1.3.1")
-    implementation("androidx.media3:media3-ui:1.3.1")
-    implementation("androidx.media3:media3-common:1.3.1")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("androidx.media3:media3-common:1.5.1")
+    implementation("androidx.media3:media3-session:1.5.1")
 
     // Optional fallback engine for containers/codecs the device ExoPlayer stack rejects.
     implementation("org.videolan.android:libvlc-all:3.6.5")

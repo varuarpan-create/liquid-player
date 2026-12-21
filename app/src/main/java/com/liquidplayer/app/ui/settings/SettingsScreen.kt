@@ -52,6 +52,8 @@ import com.liquidplayer.app.ui.theme.TextSecondary
 @Composable
 fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
     val settings by app.settings.state.collectAsStateWithLifecycle()
+    // Reactive count: updates the moment a rescan finishes.
+    val videos by app.videos.videos.collectAsStateWithLifecycle()
     BackHandler { onBack() }
 
     Column(Modifier.fillMaxSize()) {
@@ -166,14 +168,28 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                 SettingsCard {
                     SwitchRow(
                         title = "Player gestures",
-                        subtitle = "Swipe sideways to seek, up or down for volume (left) and brightness (right), pinch to zoom",
+                        subtitle = if (settings.swapGestureSides)
+                            "Swipe sideways to seek, up or down for brightness (left) and volume (right), pinch to zoom"
+                        else
+                            "Swipe sideways to seek, up or down for volume (left) and brightness (right), pinch to zoom",
                         checked = settings.gesturesEnabled,
                         onChange = { app.settings.setGestures(it) }
                     )
                     Divider()
                     SwitchRow(
+                        title = "Swap brightness & volume sides",
+                        subtitle = if (settings.swapGestureSides)
+                            "Left half = brightness, right half = volume"
+                        else
+                            "Left half = volume, right half = brightness",
+                        checked = settings.swapGestureSides,
+                        onChange = { app.settings.setSwapGestureSides(it) },
+                        enabled = settings.gesturesEnabled
+                    )
+                    Divider()
+                    SwitchRow(
                         title = "Brightness swipe",
-                        subtitle = "Swipe up or down on the right half",
+                        subtitle = if (settings.swapGestureSides) "Swipe up or down on the left half" else "Swipe up or down on the right half",
                         checked = settings.brightnessGesture,
                         onChange = { app.settings.setBrightnessGesture(it) },
                         enabled = settings.gesturesEnabled
@@ -181,7 +197,7 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                     Divider()
                     SwitchRow(
                         title = "Volume swipe",
-                        subtitle = "Swipe up or down on the left half",
+                        subtitle = if (settings.swapGestureSides) "Swipe up or down on the right half" else "Swipe up or down on the left half",
                         checked = settings.volumeGesture,
                         onChange = { app.settings.setVolumeGesture(it) },
                         enabled = settings.gesturesEnabled
@@ -205,6 +221,18 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                         options = listOf("Small" to 0, "Normal" to 1, "Large" to 2, "Huge" to 3),
                         selected = settings.subtitleSizeIndex,
                         onSelect = { app.settings.setSubtitleSize(it) }
+                    )
+                }
+            }
+
+            item { SectionTitle("Playback in background") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        title = "Audio-only background play",
+                        subtitle = "Keep audio playing with a notification when you leave the app or turn the screen off",
+                        checked = settings.audioOnlyBackground,
+                        onChange = { app.settings.setAudioOnlyBackground(it) }
                     )
                 }
             }
@@ -265,7 +293,7 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Rescan library", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                            Text("${app.videos.videos.value.size} videos found", color = TextSecondary, fontSize = 11.5.sp)
+                            Text("${videos.size} videos found", color = TextSecondary, fontSize = 11.5.sp)
                         }
                         GlassPill(onClick = { app.videos.refresh() }) {
                             ChipLabel("Rescan", false)
@@ -284,7 +312,8 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                             "Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})  ·  " +
                                 "Video only, no music or playlist tabs.\n" +
                                 "Playback: Media3 (ExoPlayer) software decoding by default, embedded " +
-                                "LibVLC software decoding for containers and codecs ExoPlayer cannot open.",
+                                "LibVLC software decoding for containers and codecs ExoPlayer cannot open. " +
+                                "LibVLC can use hardware decoding when available and falls back to software.",
                             color = TextSecondary,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp

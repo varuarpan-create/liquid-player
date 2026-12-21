@@ -1,8 +1,22 @@
 package com.liquidplayer.app.ui.player
 
 import android.app.PictureInPictureParams
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.view.PixelCopy
+import android.media.MediaScannerConnection
+import android.provider.MediaStore
+import android.os.Environment
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.ViewGroup
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MimeTypes
+import java.io.File
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
@@ -201,19 +215,57 @@ class PlayerActivity : ComponentActivity() {
 
     /** Per-file escalation memory so an automatic repair is tried at most once per stage. */
     private var swTriedFor: Int = -1
-    private var vlcTriedFor: Int = -1
-
-    /** Watchdog state for the current load attempt (see beginLoadWatch). */
-    private var loadGeneration: Int = 0
-    private var loadWatchIndex: Int = -1
-    private var loadWatchEngine: String = "ExoPlayer"
-    private val loadWatchdog = Runnable { onLoadTimeout() }
-
-    /** "isPlaying but position frozen" tracking. */
-    private var stallPos: Long = -1L
-    private var stallSince: Long = 0L
-    private var stallTriedFor: Int = -1
     private var vlcSwTriedFor: Int = -1
+
+    private val resumeCtl = ResumeController()
+    private val audioEffects: AudioEffects by lazy { AudioEffects(this) }
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** Engine routing + watchdog bookkeeping (see PlaybackEngineCoordinator). */
+    private val engineCoordinator: PlaybackEngineCoordinator by lazy {
+        PlaybackEngineCoordinator(mainHandler, object : PlaybackEngineCoordinator.Callbacks {
+            override fun onLoadTimeout(index: Int, elapsedMs: Long) = onLoadTimeout()
+            override fun onFirstFrameTimeout(index: Int, elapsedMs: Long) = onFirstFrameTimeout()
+            override fun onVideoWatchdog(index: Int) = handleVideoWatchdog(index)
+            override fun onStallDetected(index: Int, positionMs: Long) = handleStallDetected(positionMs)
+            override fun onSleepTick() = updateSleepTimer()
+        })
+    }
+
+    /** External subtitle + sync offset state. */
+    private var externalSubtitleUri: Uri? = null
+    private var subtitleDelaySec: Float = 0f
+
+    /** Sleep timer / A-B repeat state. */
+    private var sleepEndAt: Long = 0L
+    private var sleepEndOfVideo: Boolean = false
+    private var abA: Long? = null
+    private var abB: Long? = null
+    private var abLoop: Boolean = false
+    private val sleepTicker = object : Runnable {
+        override fun run() {
+            updateSleepTimer()
+            if (sleepEndAt > 0L || sleepEndOfVideo) mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private val subtitlePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            applyExternalSubtitle(uri)
+        }
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) captureFrame() else {
+            ui.hud = "Storage permission is needed to save screenshots"
+            ui.hudUntil = System.currentTimeMillis() + 2200
+        }
+    }
 
     private var uris: List<String> = emptyList()
     private var titles: List<String> = emptyList()
@@ -226,16 +278,6 @@ class PlayerActivity : ComponentActivity() {
     /** What this phone advertises for HEVC; drives engine routing and error text. */
     private val hevcSupport by lazy { CodecSupport.hevc() }
 
-    /** Set once ExoPlayer reports a real video size for the current item. */
-    private var videoOutputSeen = false
-
-    /** Set by Player.Listener.onRenderedFirstFrame for the current ExoPlayer attempt. */
-    private var firstFrameSeen = false
-    /** Per-file guard so the first-frame watchdog hands a file to LibVLC at most once. */
-    private var firstFrameTriedFor = -1
-    /** When the current load attempt started, for the timing lines in logcat. */
-    private var loadStartedAt = 0L
-    private val firstFrameWatchdog = Runnable { onFirstFrameTimeout() }
 
     /** Wrapper so a null probe result (profile not exposed) can also be cached. */
     private data class HevcProbe(val info: CodecSupport.HevcFileInfo?)
@@ -250,27 +292,14 @@ class PlayerActivity : ComponentActivity() {
     /** Guards an async pre-start probe: a newer playIndex/onNewIntent cancels the old one. */
     private var startGeneration = 0
 
-    /** Per-file guard for the "audio plays, no picture" watchdog. */
-    private var silentFailureTriedFor = -1
-
     private val ui = PlayerUiState()
     private var resumedFor: String? = null
 
-    /**
-     * Resume position the engine has been told to go to but has not reached yet. While it is
-     * pending, progress saves are suppressed so a still-opening file cannot overwrite the saved
-     * position with 0.
-     */
-    private var pendingResumeTarget = 0L
-    private var pendingResumeSetAt = 0L
     /**
      * Saved position waiting for ExoPlayer to reach READY with a real duration. Seeking before
      * that is lost or applied against a provisional duration, which restarted resumed files.
      */
     private var pendingReadySeekMs = 0L
-    private var forceVlcIndex: Int = -1
-    /** Until this time a backwards position write is treated as the user's own seek. */
-    private var allowBackwardSaveUntil: Long = 0L
     private var saveJobStarted = false
     private var lastSavedAt = 0L
     private var userAspectOverride = false
@@ -284,7 +313,6 @@ class PlayerActivity : ComponentActivity() {
     private var brightnessUserSet = false
 
     private val audioManager: AudioManager by lazy { getSystemService(AudioManager::class.java) }
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /**
      * Takes a file that came from outside the library ("open with", share sheet, file manager)
@@ -322,9 +350,9 @@ class PlayerActivity : ComponentActivity() {
         if (!adoptExternalIntent(intent)) return
         startFromZero = true
         swTriedFor = -1
-        vlcTriedFor = -1
-        silentFailureTriedFor = -1
-        forceVlcIndex = -1
+        engineCoordinator.resetTriedFlags()
+        engineCoordinator.forceVlcIndex = -1
+        engineCoordinator.resetForItem()
         ui.index = 0
         ui.total = 1
         ui.error = null
@@ -350,7 +378,10 @@ class PlayerActivity : ComponentActivity() {
         val start = intent.getIntExtra(EXTRA_START, 0).coerceIn(0, uris.lastIndex)
         startFromZero = intent.getBooleanExtra(EXTRA_FROM_START, false)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val initialSettings = app.settings.state.value
+        if (!initialSettings.audioOnlyBackground) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -377,6 +408,8 @@ class PlayerActivity : ComponentActivity() {
         ui.brightness = currentScreenBrightness()
         ui.volume = currentVolume()
         ui.subtitlesEnabled = settings.subtitlesEnabled
+        ui.subtitleSizeIndex = settings.subtitleSizeIndex
+        ui.eqLevels = AudioEffects.PRESET_LEVELS.getValue("Normal").toList()
         ui.hideAt = System.currentTimeMillis() + CONTROLS_TIMEOUT_MS
         bindQueue(start)
         startPlaybackAt(start)
@@ -482,7 +515,14 @@ class PlayerActivity : ComponentActivity() {
                         val dur = player.duration.coerceAtLeast(ui.duration)
                         app.playback.save(uri, dur, dur, ui.speed, ui.aspect, savedBrightness(), finished = true)
                     }
-                    if (app.settings.state.value.autoplayNext && ui.index < uris.lastIndex) {
+                    if (abLoop && abA != null && abB != null) {
+                        seekNow(abA!!)
+                        player.playWhenReady = true
+                    } else if (sleepEndOfVideo) {
+                        clearSleepTimerState()
+                        ui.hud = "Sleep timer ended"
+                        ui.hudUntil = System.currentTimeMillis() + 2000
+                    } else if (app.settings.state.value.autoplayNext && ui.index < uris.lastIndex) {
                         playIndex(ui.index + 1, keepAwake = true)
                     }
                 }
@@ -513,12 +553,9 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onRenderedFirstFrame() {
             if (vlcActive) return
-            val first = !firstFrameSeen
-            firstFrameSeen = true
-            videoOutputSeen = true
+            val first = engineCoordinator.markFirstFrameSeen()
             if (first) {
-                mainHandler.removeCallbacks(firstFrameWatchdog)
-                val took = if (loadStartedAt > 0L) System.currentTimeMillis() - loadStartedAt else 0L
+                val took = if (engineCoordinator.loadStartedAt > 0L) System.currentTimeMillis() - engineCoordinator.loadStartedAt else 0L
                 android.util.Log.i(
                     "PlayerActivity",
                     "first frame rendered in ${took}ms hevc=${isHevc(ui.index)} pos=${player.currentPosition} " +
@@ -527,8 +564,14 @@ class PlayerActivity : ComponentActivity() {
             }
         }
 
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            audioEffects.attach(audioSessionId)
+            audioEffects.setBoostPercent(ui.boostPercent)
+            audioEffects.setPreset(ui.eqPreset)
+        }
+
         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
-            if (videoSize.width > 0 && videoSize.height > 0) videoOutputSeen = true
+            if (videoSize.width > 0 && videoSize.height > 0) engineCoordinator.markVideoOutputSeen()
             ui.videoRatio = if (videoSize.width > 0 && videoSize.height > 0) {
                 videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             } else 0f
@@ -543,25 +586,23 @@ class PlayerActivity : ComponentActivity() {
      * playing but ExoPlayer never reported a video size" once per file and hand it to LibVLC.
      */
     private fun armVideoWatchdog(index: Int, attempt: Int = 0) {
-        videoOutputSeen = false
-        mainHandler.postDelayed({
-            if (vlcActive || ui.index != index || videoOutputSeen) return@postDelayed
-            if (!::player.isInitialized) return@postDelayed
-            // Slow devices (and files on a slow SD card) reach READY well after 2.6s: keep
-            // re-checking instead of giving up on the first look, or a black screen never
-            // escalates because nobody looks again.
-            if (player.playbackState != Player.STATE_READY) {
-                if (attempt < 6) armVideoWatchdog(index, attempt + 1)
-                return@postDelayed
-            }
-            if (player.videoSize.width > 0 && player.videoSize.height > 0) {
-                videoOutputSeen = true
-                return@postDelayed
-            }
-            if (            silentFailureTriedFor == index) return@postDelayed
-            val position = if (pendingResumeTarget > 0L) pendingResumeTarget else player.currentPosition.coerceAtLeast(0L)
-            handOffToVlc(index, position, "No picture from this codec · trying VLC engine")
-        }, 2600L)
+        engineCoordinator.armVideoWatchdog(index, attempt)
+    }
+
+    private fun handleVideoWatchdog(index: Int) {
+        if (vlcActive || ui.index != index || engineCoordinator.hasVideoOutput()) return
+        if (!::player.isInitialized) return
+        if (player.playbackState != Player.STATE_READY) {
+            mainHandler.postDelayed({ armVideoWatchdog(index) }, 2600L)
+            return
+        }
+        if (player.videoSize.width > 0 && player.videoSize.height > 0) {
+            engineCoordinator.markVideoOutputSeen()
+            return
+        }
+        if (engineCoordinator.silentFailureTriedFor == index) return
+        val position = if (resumeCtl.pendingTarget > 0L) resumeCtl.pendingTarget else player.currentPosition.coerceAtLeast(0L)
+        handOffToVlc(index, position, "No picture from this codec · trying VLC engine")
     }
 
     // ------------------------------------------------------- first frame guard
@@ -582,19 +623,19 @@ class PlayerActivity : ComponentActivity() {
         if (vlcActive) return
         val index = ui.index
         if (index !in uris.indices) return
-        if (firstFrameSeen || videoOutputSeen) return
+        if (engineCoordinator.hasVideoOutput()) return
         if (ui.error != null || ui.resumeEntry != null) return
         if (!::player.isInitialized) return
-        if (firstFrameTriedFor == index) return
+        if (engineCoordinator.firstFrameTriedFor == index) return
         // The user paused while the first frame was still coming: switching engines under a
         // paused video would be a surprise, so keep the file where it is and check again later.
-        if (!player.playWhenReady && pendingResumeTarget <= 0L) {
+        if (!player.playWhenReady && resumeCtl.pendingTarget <= 0L) {
             android.util.Log.i("PlayerActivity", "first-frame guard deferred: player is paused")
-            mainHandler.postDelayed(firstFrameWatchdog, 3000L)
+            mainHandler.postDelayed({ onFirstFrameTimeout() }, 3000L)
             return
         }
-        val at = if (pendingResumeTarget > 0L) pendingResumeTarget else player.currentPosition.coerceAtLeast(0L)
-        val elapsed = System.currentTimeMillis() - loadStartedAt
+        val at = if (resumeCtl.pendingTarget > 0L) resumeCtl.pendingTarget else player.currentPosition.coerceAtLeast(0L)
+        val elapsed = System.currentTimeMillis() - engineCoordinator.loadStartedAt
         val info = hevcFileInfo(index)
         android.util.Log.w(
             "PlayerActivity",
@@ -624,10 +665,11 @@ class PlayerActivity : ComponentActivity() {
         val wasPlaying = if (::player.isInitialized) player.playWhenReady else true
         val target = atMs.coerceAtLeast(0L)
         val entry = app.playback.entryFor(uriKey)
-        firstFrameTriedFor = index
-        silentFailureTriedFor = index
-        vlcTriedFor = index
-        forceVlcIndex = index
+        engineCoordinator.firstFrameTriedFor = index
+        engineCoordinator.silentFailureTriedFor = index
+        engineCoordinator.vlcTriedFor = index
+        engineCoordinator.forceVlcIndex = index
+        engineCoordinator.resetForItem()
         ui.error = null
         ui.resumeEntry = null
         ui.hud = reason
@@ -635,22 +677,24 @@ class PlayerActivity : ComponentActivity() {
         if (!applyEngineFor(index)) return false
         if (target > 0L) {
             resumedFor = uriKey
-            armResumeTarget(target)
-            allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+            resumeCtl.arm(target)
+            resumeCtl.allowBackwardSave()
         }
         ui.isBuffering = true
         engine.load(
             Uri.parse(uriKey),
             target,
             ui.speed,
-            // LibVLC always runs software decoding.
-            true,
+            // Allow LibVLC hardware decoding first; VlcEngine falls back once to software.
+            false,
             ui.subtitlesEnabled,
             wasPlaying,
-            trustedDurMs = entry?.durationMs ?: 0L
+            trustedDurMs = entry?.durationMs ?: 0L,
+            externalSubtitle = externalSubtitleUri,
+            subtitleDelaySec = subtitleDelaySec
         )
         engine.setAspect(ui.aspect)
-        ui.engineLabel = "LibVLC · SW"
+        ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
         beginLoadWatch(index, ui.engineLabel ?: "LibVLC")
         if (entry != null && ui.duration <= 0L) ui.duration = entry.durationMs
         android.util.Log.i(
@@ -669,32 +713,15 @@ class PlayerActivity : ComponentActivity() {
      * no way out. Cleared by [clearLoadWatch] the moment the engine shows real progress.
      */
     private fun beginLoadWatch(index: Int, engine: String) {
-        loadGeneration++
-        loadWatchIndex = index
-        loadWatchEngine = engine
-        stallPos = -1L
-        stallSince = 0L
+        engineCoordinator.beginLoadWatch(index, engine, isHevc(index))
         ui.isBuffering = true
         ui.loadStage = "Starting $engine"
         ui.loadSince = System.currentTimeMillis()
         ui.hudUntil = 0L
-        mainHandler.removeCallbacks(loadWatchdog)
-        loadStartedAt = System.currentTimeMillis()
-        val budget = if (engine.startsWith("LibVLC")) VLC_LOAD_TIMEOUT_MS else LOAD_TIMEOUT_MS
-        mainHandler.postDelayed(loadWatchdog, budget)
-        // Deliberately independent of the load watchdog: that one is cleared the moment the
-        // player reaches READY, and a decoder that opens the file but never paints gets there
-        // too, so it cannot cover this case on its own.
-        mainHandler.removeCallbacks(firstFrameWatchdog)
-        if (!engine.startsWith("LibVLC")) {
-            firstFrameSeen = false
-            val frameBudget = if (isHevc(index)) HEVC_FIRST_FRAME_MS else FIRST_FRAME_MS
-            mainHandler.postDelayed(firstFrameWatchdog, frameBudget)
-        }
     }
 
     private fun clearLoadWatch() {
-        mainHandler.removeCallbacks(loadWatchdog)
+        engineCoordinator.clearLoadWatch()
         ui.loadStage = null
         ui.loadSince = 0L
     }
@@ -718,7 +745,7 @@ class PlayerActivity : ComponentActivity() {
      * The spinner is always turned off here, whatever happens next.
      */
     private fun onLoadTimeout() {
-        val index = loadWatchIndex
+        val index = engineCoordinator.loadWatchIndex
         if (index !in uris.indices) return
         if (ui.error != null || ui.resumeEntry != null) return
         if (engineHasOutput()) {
@@ -728,7 +755,7 @@ class PlayerActivity : ComponentActivity() {
         android.util.Log.w(
             "PlayerActivity",
             "load timeout after ${System.currentTimeMillis() - ui.loadSince}ms " +
-                "engine=$loadWatchEngine vlc=$vlcActive state=${if (::player.isInitialized) player.playbackState else -1} " +
+                "engine=${engineCoordinator.loadWatchEngine} vlc=$vlcActive state=${if (::player.isInitialized) player.playbackState else -1} " +
                 "file=${names.getOrElse(index) { uris[index] }}"
         )
         ui.isBuffering = false
@@ -741,7 +768,7 @@ class PlayerActivity : ComponentActivity() {
         // LibVLC already runs software decoding, and ExoPlayer is built software-first, so the
         // only remaining step is one handoff from ExoPlayer to LibVLC.
         if (!vlcActive) {
-            val at = if (pendingResumeTarget > 0L) pendingResumeTarget
+            val at = if (resumeCtl.pendingTarget > 0L) resumeCtl.pendingTarget
                 else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
             if (handOffToVlc(index, at, "Nothing after ${seconds}s · trying the VLC engine", elapsedMs = seconds * 1000L)) return
         }
@@ -765,27 +792,13 @@ class PlayerActivity : ComponentActivity() {
 
     /** Playing but the position is not moving: same escalation, without waiting for an error. */
     private fun trackStall(position: Long) {
-        if (!ui.isPlaying || ui.resumeEntry != null) {
-            stallPos = position
-            stallSince = 0L
-            return
-        }
-        if (position > stallPos + 200L || stallPos < 0L) {
-            stallPos = position
-            stallSince = 0L
-            return
-        }
-        if (stallSince == 0L) {
-            stallSince = System.currentTimeMillis()
-            return
-        }
-        if (System.currentTimeMillis() - stallSince < STALL_TIMEOUT_MS) return
+        engineCoordinator.trackStall(ui.isPlaying, ui.resumeEntry != null, position)
+    }
+
+    private fun handleStallDetected(position: Long) {
         val index = ui.index
-        if (stallTriedFor == index) return
-        stallTriedFor = index
-        stallSince = 0L
         android.util.Log.w("PlayerActivity", "playback stalled at ${position}ms on $index (vlc=$vlcActive)")
-        if (!vlcActive && vlcTriedFor != index) {
+        if (!vlcActive && engineCoordinator.vlcTriedFor != index) {
             if (handOffToVlc(index, position, "Playback stalled · trying the VLC engine")) return
         }
         ui.isBuffering = false
@@ -843,9 +856,9 @@ class PlayerActivity : ComponentActivity() {
      */
     private fun autoRepair(error: PlaybackException): Boolean {
         val index = ui.index
-        if (vlcTriedFor != index) {
-            vlcTriedFor = index
-            val at = if (pendingResumeTarget > 0L) pendingResumeTarget
+        if (engineCoordinator.vlcTriedFor != index) {
+            engineCoordinator.vlcTriedFor = index
+            val at = if (resumeCtl.pendingTarget > 0L) resumeCtl.pendingTarget
                 else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
             if (handOffToVlc(index, at, "Switching to VLC engine")) return true
         }
@@ -865,7 +878,7 @@ class PlayerActivity : ComponentActivity() {
         val index = ui.index.coerceIn(0, uris.lastIndex)
         val position = maxOf(
             if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L,
-            pendingResumeTarget
+            resumeCtl.pendingTarget
         )
         ui.error = null
         ui.isBuffering = true
@@ -881,7 +894,7 @@ class PlayerActivity : ComponentActivity() {
         // its real duration exist. Seeking before that was dropped or clamped.
         if (position > 0L) {
             pendingReadySeekMs = position
-            armResumeTarget(position)
+            resumeCtl.arm(position)
             player.playWhenReady = false
         } else {
             pendingReadySeekMs = 0L
@@ -931,15 +944,11 @@ class PlayerActivity : ComponentActivity() {
      * LiquidApp and the pre-start probe), so the engine is picked once, before any prepare().
      */
     private fun routeToVlc(index: Int): Boolean {
-        if (forceVlcIndex == index) return true
         val name = names.getOrElse(index) { uris.getOrElse(index) { "" } }
-        val ext = name.substringAfterLast('.', "").lowercase().substringBefore('?')
-        if (ext in VLC_EXTENSIONS) return true
         val mime = mimes.getOrElse(index) { "" }.lowercase()
-        if (mime in VLC_MIME_TYPES) return true
         // HEVC and every other codec stay on ExoPlayer's software-first renderer; LibVLC is
         // only picked for containers ExoPlayer cannot open, so startup needs no codec probe.
-        return false
+        return engineCoordinator.routeToVlc(index, name, mime, VLC_EXTENSIONS, VLC_MIME_TYPES)
     }
 
     private fun ensureVlc(): VlcEngine? {
@@ -959,7 +968,7 @@ class PlayerActivity : ComponentActivity() {
             }
             if (!playing && engine.lengthMs() > 0L) clearLoadWatch()
             if (vlcActive) {
-                ui.engineLabel = "LibVLC · SW"
+                ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
             }
             val length = engine.lengthMs()
             if (length > 0L) ui.duration = length
@@ -975,7 +984,14 @@ class PlayerActivity : ComponentActivity() {
                 val dur = engine.lengthMs().takeIf { it > 0L } ?: ui.duration
                 app.playback.save(uri, dur, dur, ui.speed, ui.aspect, savedBrightness(), finished = true)
             }
-            if (app.settings.state.value.autoplayNext && ui.index < uris.lastIndex) {
+            if (abLoop && abA != null && abB != null) {
+                seekNow(abA!!)
+                vlc?.play()
+            } else if (sleepEndOfVideo) {
+                clearSleepTimerState()
+                ui.hud = "Sleep timer ended"
+                ui.hudUntil = System.currentTimeMillis() + 2000
+            } else if (app.settings.state.value.autoplayNext && ui.index < uris.lastIndex) {
                 playIndex(ui.index + 1, keepAwake = true)
             }
         }
@@ -1001,7 +1017,7 @@ class PlayerActivity : ComponentActivity() {
             val engine = ensureVlc()
             if (engine == null) {
                 // LibVLC is unusable here; stay on ExoPlayer instead of showing a black screen.
-                forceVlcIndex = -1
+                engineCoordinator.forceVlcIndex = -1
                 if (vlcActive) {
                     vlcActive = false
                     playerView?.player = player
@@ -1056,7 +1072,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun seekNow(ms: Long) {
-        allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+        resumeCtl.allowBackwardSave()
         val max = trustedDurationNow()
         val target = if (max > 0L) ms.coerceIn(0L, max) else ms.coerceAtLeast(0L)
         if (vlcActive) vlc?.seekTo(target) else if (::player.isInitialized) player.seekTo(target)
@@ -1076,13 +1092,13 @@ class PlayerActivity : ComponentActivity() {
         when (decision.action) {
             ResumeAction.RESUME -> {
                 resumedFor = uriKey
-                armResumeTarget(decision.startMs)
+                resumeCtl.arm(decision.startMs)
             }
             ResumeAction.ASK -> {
                 ui.resumeEntry = entry
                 // Park on the resume point while the dialog is up: the file opens at a real
                 // position instead of 0, so a background save can never overwrite it with 0.
-                armResumeTarget(decision.startMs)
+                resumeCtl.arm(decision.startMs)
             }
             ResumeAction.START -> Unit
         }
@@ -1091,14 +1107,16 @@ class PlayerActivity : ComponentActivity() {
             Uri.parse(uriKey),
             startMs,
             ui.speed,
-            // LibVLC always runs software decoding.
-            true,
+            // Allow LibVLC hardware decoding first; VlcEngine falls back once to software.
+            false,
             ui.subtitlesEnabled,
             autoplay,
-            trustedDurMs = entry?.durationMs ?: 0L
+            trustedDurMs = entry?.durationMs ?: 0L,
+            externalSubtitle = externalSubtitleUri,
+            subtitleDelaySec = subtitleDelaySec
         )
         engine.setAspect(ui.aspect)
-        ui.engineLabel = "LibVLC · SW"
+        ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
         beginLoadWatch(ui.index, ui.engineLabel ?: "LibVLC")
         if (entry != null && ui.duration <= 0L) ui.duration = entry.durationMs
     }
@@ -1108,11 +1126,8 @@ class PlayerActivity : ComponentActivity() {
     private fun retryPlayback() {
         val index = ui.index
         swTriedFor = -1
-        vlcTriedFor = -1
-        stallTriedFor = -1
-        // An explicit Retry from the user gets a fresh first-frame budget on the same engine.
-        firstFrameTriedFor = -1
-        silentFailureTriedFor = -1
+        engineCoordinator.resetTriedFlags()
+        engineCoordinator.resetForItem()
         ui.error = null
         ui.isBuffering = true
         if (vlcActive) {
@@ -1140,8 +1155,8 @@ class PlayerActivity : ComponentActivity() {
     private fun tryVlcForCurrent() {
         val index = ui.index
         ui.error = null
-        forceVlcIndex = index
-        vlcTriedFor = index
+        engineCoordinator.forceVlcIndex = index
+        engineCoordinator.vlcTriedFor = index
         if (vlcActive) {
             // Already on the embedded LibVLC engine (software decoding): try the VLC app next.
             launchExternalVlc()
@@ -1170,7 +1185,7 @@ class PlayerActivity : ComponentActivity() {
             return
         }
         val index = ui.index
-        val at = if (pendingResumeTarget > 0L) pendingResumeTarget
+        val at = if (resumeCtl.pendingTarget > 0L) resumeCtl.pendingTarget
             else if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
         ui.error = null
         handOffToVlc(index, at, "Trying VLC engine")
@@ -1190,18 +1205,38 @@ class PlayerActivity : ComponentActivity() {
             }
     }
 
-    private fun bindQueue(start: Int) {
-        val items = uris.mapIndexed { i, uri ->
-            MediaItem.Builder()
-                .setUri(Uri.parse(uri))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(titles.getOrElse(i) { "Video" })
-                        .setArtist(folders.getOrElse(i) { "" })
-                        .build()
+    private fun buildMediaItem(i: Int): MediaItem {
+        val builder = MediaItem.Builder()
+            .setUri(Uri.parse(uris[i]))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(titles.getOrElse(i) { "Video" })
+                    .setArtist(folders.getOrElse(i) { "" })
+                    .build()
+            )
+        val sub = externalSubtitleUri
+        if (sub != null) {
+            val name = ui.externalSubtitleName ?: ExternalSubtitles.displayName(this, sub)
+            val resolved = ExternalSubtitles.shiftedUri(this, sub, subtitleDelaySec, name)
+            val mime = ExternalSubtitles.mimeType(sub, name)
+            runCatching {
+                builder.setSubtitleConfigurations(
+                    listOf(
+                        MediaItem.SubtitleConfiguration.Builder(resolved)
+                            .setMimeType(mime)
+                            .setLanguage("und")
+                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            .setLabel(name)
+                            .build()
+                    )
                 )
-                .build()
+            }
         }
+        return builder.build()
+    }
+
+    private fun bindQueue(start: Int) {
+        val items = uris.indices.map { i -> buildMediaItem(i) }
         if (!vlcActive) player.setMediaItems(items, start, 0L)
         ui.index = start
         ui.total = items.size
@@ -1235,7 +1270,7 @@ class PlayerActivity : ComponentActivity() {
         if (startFromZero) {
             // "Play from start": forget the old point explicitly and allow saves to move back.
             app.playback.clearPosition(uriKey)
-            allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+            resumeCtl.allowBackwardSave()
         }
         if (player.mediaItemCount == 0 || player.currentMediaItemIndex != start) bindQueue(start)
         val decision = PlayerController.decideResume(entry, s.resumeMode, startFromZero)
@@ -1250,7 +1285,7 @@ class PlayerActivity : ComponentActivity() {
             ResumeAction.RESUME -> {
                 // Seek after READY (applyPendingExoSeek), not before prepare().
                 pendingReadySeekMs = decision.startMs
-                armResumeTarget(decision.startMs)
+                resumeCtl.arm(decision.startMs)
                 resumedFor = uriKey
                 player.playWhenReady = false
             }
@@ -1276,7 +1311,7 @@ class PlayerActivity : ComponentActivity() {
         if (dur <= 0L) return
         pendingReadySeekMs = 0L
         val safe = target.coerceIn(0L, dur)
-        allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+        resumeCtl.allowBackwardSave()
         android.util.Log.i("PlayerActivity", "resume seek applied after READY: ${safe}ms dur=${dur}ms")
         player.seekTo(safe)
         ui.position = safe
@@ -1339,7 +1374,7 @@ class PlayerActivity : ComponentActivity() {
     private fun playIndex(index: Int, keepAwake: Boolean) {
         if (index !in uris.indices) return
         saveProgress()
-        armResumeTarget(0L)
+        resumeCtl.arm(0L)
         ui.error = null
         ui.ended = false
         resumedFor = null
@@ -1618,6 +1653,12 @@ class PlayerActivity : ComponentActivity() {
                 // pending saved-position seek now.
                 if (!vlcActive && pendingReadySeekMs > 0L) applyPendingExoSeek()
                 trackStall(ui.position)
+                // A-B repeat: jump back to A when playback reaches B.
+                if (abLoop && abA != null && abB != null) {
+                    val a = abA!!
+                    val b = abB!!
+                    if (ui.position >= b) seekNow(a)
+                }
                 val now = System.currentTimeMillis()
                 if (now - lastSavedAt > PROGRESS_SAVE_MS) {
                     lastSavedAt = now
@@ -1634,7 +1675,7 @@ class PlayerActivity : ComponentActivity() {
 
     private fun saveProgress(sync: Boolean = false) {
         val uri = uris.getOrNull(ui.index) ?: return
-        if (resumeTargetPending()) return
+        if (resumeCtl.targetPending(positionNow())) return
         val pos = positionNow()
         val dur = durationNow()
         if (pos <= 0L && dur <= 0L) return
@@ -1643,37 +1684,175 @@ class PlayerActivity : ComponentActivity() {
         // still opening, or a seek libvlc dropped, reports a small number, and writing it back
         // silently destroyed the resume point (so the next open started from the beginning).
         // A deliberate user seek (or Restart, which clears the entry) opens this for a moment.
-        if (saved > 0L && pos < saved - BACKWARD_JUMP_GUARD_MS &&
-            System.currentTimeMillis() > allowBackwardSaveUntil
-        ) {
-            return
-        }
+        if (resumeCtl.wouldJumpBackwards(saved, pos)) return
+        // Writes are asynchronous on Dispatchers.IO; "sync" no longer blocks the UI thread.
         app.playback.save(uri, pos, dur, ui.speed, ui.aspect, savedBrightness(), sync = sync)
     }
 
-    /**
-     * True while a resume seek that was asked for has not landed yet. Engines report position 0
-     * for a moment after a file opens, and saving that would overwrite the very resume point the
-     * user just picked (that is how "resume" used to end up restarting at the beginning for good).
-     */
-    private fun resumeTargetPending(): Boolean {
-        val target = pendingResumeTarget
-        if (target <= 0L) return false
-        if (positionNow() >= target - RESUME_TOLERANCE_MS ||
-            System.currentTimeMillis() - pendingResumeSetAt > RESUME_GATE_MAX_MS
-        ) {
-            armResumeTarget(0L)
-            return false
+    // ---------------------------------------------------------------- external subtitles
+
+    private fun applyExternalSubtitle(uri: Uri) {
+        val name = ExternalSubtitles.displayName(this, uri)
+        externalSubtitleUri = uri
+        subtitleDelaySec = 0f
+        ui.externalSubtitleName = name
+        ui.subtitleDelaySec = 0f
+        ui.subtitlesEnabled = true
+        app.settings.setSubtitles(true)
+        if (vlcActive) {
+            vlc?.setExternalSubtitle(uri)
+        } else if (::player.isInitialized) {
+            applyExoSubtitleChange()
         }
-        return true
+        ui.hud = "Subtitle added · ${name.take(28)}"
+        ui.hudUntil = System.currentTimeMillis() + 1800
     }
 
-    private fun armResumeTarget(ms: Long) {
-        pendingResumeTarget = ms.coerceAtLeast(0L)
-        pendingResumeSetAt = if (pendingResumeTarget > 0L) System.currentTimeMillis() else 0L
+    /** Rebinds the current ExoPlayer item with the shifted external subtitle at the same position. */
+    private fun applyExoSubtitleChange() {
+        if (vlcActive || !::player.isInitialized) return
+        val pos = positionNow()
+        val wasPlaying = player.playWhenReady
+        player.setMediaItem(buildMediaItem(ui.index), pos)
+        player.prepare()
+        player.playWhenReady = wasPlaying
+    }
+
+    // ---------------------------------------------------------------- sleep timer / A-B
+
+    private fun pausePlaybackNow() {
+        if (vlcActive) vlc?.pause() else if (::player.isInitialized) player.pause()
+    }
+
+    private fun clearSleepTimerState() {
+        sleepEndAt = 0L
+        sleepEndOfVideo = false
+        ui.sleepTimerLabel = null
+        ui.sleepTimerEndOfVideo = false
+        mainHandler.removeCallbacks(sleepTicker)
+    }
+
+    private fun updateSleepTimer() {
+        if (sleepEndOfVideo) {
+            ui.sleepTimerLabel = "End of video"
+            ui.sleepTimerEndOfVideo = true
+            return
+        }
+        val end = sleepEndAt
+        if (end <= 0L) {
+            ui.sleepTimerLabel = null
+            ui.sleepTimerEndOfVideo = false
+            return
+        }
+        val remaining = end - System.currentTimeMillis()
+        if (remaining <= 0L) {
+            clearSleepTimerState()
+            pausePlaybackNow()
+            ui.hud = "Sleep timer ended"
+            ui.hudUntil = System.currentTimeMillis() + 2000
+            return
+        }
+        ui.sleepTimerEndOfVideo = false
+        ui.sleepTimerLabel = "%02d:%02d left".format(remaining / 60000, (remaining % 60000) / 1000)
+    }
+
+    // ---------------------------------------------------------------- screenshots
+
+    private fun takeScreenshot() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        captureFrame()
+    }
+
+    private fun findSurfaceView(root: View?): SurfaceView? {
+        if (root == null) return null
+        if (root is SurfaceView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findSurfaceView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun captureFrame() {
+        val sv = findSurfaceView(playerView) ?: findSurfaceView(vlc?.surface)
+        if (sv == null || sv.width <= 0 || sv.height <= 0) {
+            ui.hud = "Screenshot is not available right now"
+            ui.hudUntil = System.currentTimeMillis() + 1600
+            return
+        }
+        val texture = findTextureView(playerView) ?: findTextureView(vlc?.surface)
+        if (texture != null && sv.width <= 0) {
+            val bmp = runCatching { texture.bitmap }.getOrNull()
+            if (bmp != null) { saveScreenshot(bmp); return }
+        }
+        val bmp = Bitmap.createBitmap(sv.width, sv.height, Bitmap.Config.ARGB_8888)
+        runCatching {
+            PixelCopy.request(sv, bmp, { result ->
+                if (result == PixelCopy.SUCCESS) saveScreenshot(bmp) else {
+                    bmp.recycle()
+                    ui.hud = "Screenshot failed"
+                    ui.hudUntil = System.currentTimeMillis() + 1600
+                }
+            }, mainHandler)
+        }.onFailure {
+            bmp.recycle()
+            ui.hud = "Screenshot failed"
+            ui.hudUntil = System.currentTimeMillis() + 1600
+        }
+    }
+
+    private fun findTextureView(root: View?): TextureView? {
+        if (root == null) return null
+        if (root is TextureView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findTextureView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun saveScreenshot(bitmap: Bitmap) {
+        val name = "LiquidPlayer_${System.currentTimeMillis()}.png"
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/LiquidPlayer")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return@runCatching false
+                resolver.openOutputStream(uri)?.use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                true
+            } else {
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "LiquidPlayer")
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, name)
+                file.outputStream().use { out -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) }
+                MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), arrayOf("image/png"), null)
+                true
+            }
+        }.getOrDefault(false)
+        bitmap.recycle()
+        ui.hud = if (ok) "Saved to Pictures/LiquidPlayer" else "Could not save screenshot"
+        ui.hudUntil = System.currentTimeMillis() + 1800
     }
 
     private fun finishPlayer() {
+        PlaybackService.stop(this)
         saveProgress(sync = true)
         // Opened from the library this activity is not the task root, so a plain finish returns to
         // the library with its scroll position intact. Opened from "open with"/share it owns its own
@@ -1694,6 +1873,14 @@ class PlayerActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        // Background audio handoff: pull the position back from the service and resume here.
+        if (PlaybackService.isRunning) {
+            val pos = PlaybackService.currentPositionMs()
+            PlaybackService.stop(this)
+            if (pos > 0L) seekNow(pos)
+            if (vlcActive) vlc?.play() else if (::player.isInitialized) player.playWhenReady = true
+            ui.isPlaying = true
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1712,21 +1899,30 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        mainHandler.removeCallbacks(firstFrameWatchdog)
-        saveProgress(sync = true)
+        engineCoordinator.cancelFirstFrameWatchdog()
+        // Non-blocking save: disk write is handled on Dispatchers.IO.
+        saveProgress()
     }
 
     override fun onStop() {
         super.onStop()
         if (!isInPictureInPictureMode) {
-            if (vlcActive) vlc?.pause() else if (::player.isInitialized) player.pause()
-            saveProgress(sync = true)
+            val uri = uris.getOrNull(ui.index)
+            if (app.settings.state.value.audioOnlyBackground && playingNow() && uri != null) {
+                // Hand playback to the MediaSessionService so audio continues in the background.
+                PlaybackService.start(this, uri, ui.title, positionNow())
+            }
+            pausePlaybackNow()
+            saveProgress()
         }
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        saveProgress(sync = true)
+        engineCoordinator.removeAll()
+        saveProgress()
+        PlaybackService.stop(this)
+        audioEffects.release()
         playerView?.player = null
         vlc?.release()
         vlc = null
@@ -1785,7 +1981,7 @@ class PlayerActivity : ComponentActivity() {
                 append(". ")
                 val tried = ArrayList<String>()
                 if (swTriedFor == ui.index) tried.add("software decoding")
-                if (vlcTriedFor == ui.index) tried.add("the VLC engine")
+                if (engineCoordinator.vlcTriedFor == ui.index) tried.add("the VLC engine")
                 if (tried.isNotEmpty()) {
                     append("Already tried ")
                     append(tried.joinToString(" and "))
@@ -1912,7 +2108,7 @@ class PlayerActivity : ComponentActivity() {
         useSoftware = { useSoftwareDecoderNow() },
         resumeEntry = { entry ->
             ui.resumeEntry = null
-            armResumeTarget(entry.positionMs)
+            resumeCtl.arm(entry.positionMs)
             // The resume prompt parks a slow file on its first frame, so give the load watchdog
             // a fresh budget: an old 12-15s deadline firing right here used to escalate to a
             // reload that started the file again from 0, which is the "waits, then plays from
@@ -1925,7 +2121,7 @@ class PlayerActivity : ComponentActivity() {
             if (vlcActive) {
                 vlc?.resumeAt(entry.positionMs)
             } else if (::player.isInitialized && player.playbackState == Player.STATE_READY) {
-                allowBackwardSaveUntil = System.currentTimeMillis() + USER_SEEK_SAVE_WINDOW_MS
+                resumeCtl.allowBackwardSave()
                 player.seekTo(entry.positionMs)
                 player.playWhenReady = true
             } else if (::player.isInitialized) {
@@ -1938,14 +2134,130 @@ class PlayerActivity : ComponentActivity() {
         restartEntry = {
             ui.resumeEntry = null
             pendingReadySeekMs = 0L
-            armResumeTarget(0L)
+            resumeCtl.arm(0L)
             // Restart means forget the position: otherwise the engine's 0 could be "saved" and
             // a later open would still offer the old resume point.
             uris.getOrNull(ui.index)?.let { app.playback.clearPosition(it) }
             seekNow(0L)
             resumedFor = uris.getOrNull(ui.index)
             if (vlcActive) vlc?.play() else player.playWhenReady = true
-        }
+        },
+        addSubtitle = {
+            ui.panel = PlayerPanel.TRACKS
+            runCatching { subtitlePicker.launch(arrayOf("*/*")) }
+                .onFailure {
+                    ui.hud = "No file picker available"
+                    ui.hudUntil = System.currentTimeMillis() + 1800
+                }
+        },
+        setSubtitleDelay = { delta ->
+            val v = (subtitleDelaySec + delta).coerceIn(-5f, 5f)
+            subtitleDelaySec = v
+            ui.subtitleDelaySec = v
+            if (vlcActive) {
+                vlc?.setSubtitleDelay(v)
+            } else if (externalSubtitleUri != null) {
+                applyExoSubtitleChange()
+            }
+            ui.hud = String.format(java.util.Locale.US, "Subtitle delay %+.1fs", v)
+            ui.hudUntil = System.currentTimeMillis() + 900
+        },
+        setSubtitleSize = { index ->
+            val idx = index.coerceIn(0, 3)
+            ui.subtitleSizeIndex = idx
+            app.settings.setSubtitleSize(idx)
+            applySubtitleStyle()
+        },
+        setBoost = { percent ->
+            val v = percent.coerceIn(AudioEffects.MIN_BOOST_PERCENT, AudioEffects.MAX_BOOST_PERCENT)
+            ui.boostPercent = v
+            audioEffects.setBoostPercent(v)
+            ui.hud = "Volume boost $v%"
+            ui.hudUntil = System.currentTimeMillis() + 800
+        },
+        setEqPreset = { name ->
+            val levels = (AudioEffects.PRESET_LEVELS[name] ?: AudioEffects.PRESET_LEVELS.getValue("Normal")).toList()
+            ui.eqPreset = name
+            ui.eqLevels = levels
+            audioEffects.setPreset(name)
+        },
+        setEqBand = { index, gain ->
+            if (index in 0..4) {
+                val levels = ui.eqLevels.toMutableList()
+                levels[index] = gain.coerceIn(-15f, 15f)
+                ui.eqLevels = levels
+                ui.eqPreset = "Custom"
+                audioEffects.setBand(index, levels[index])
+            }
+        },
+        setSleepTimer = { minutes ->
+            if (minutes <= 0) {
+                clearSleepTimerState()
+            } else {
+                sleepEndOfVideo = false
+                sleepEndAt = System.currentTimeMillis() + minutes * 60_000L
+                ui.sleepTimerEndOfVideo = false
+                mainHandler.removeCallbacks(sleepTicker)
+                mainHandler.post(sleepTicker)
+                updateSleepTimer()
+            }
+        },
+        setSleepEndOfVideo = {
+            sleepEndAt = 0L
+            sleepEndOfVideo = true
+            ui.sleepTimerEndOfVideo = true
+            ui.sleepTimerLabel = "End of video"
+            mainHandler.removeCallbacks(sleepTicker)
+        },
+        clearSleepTimer = { clearSleepTimerState() },
+        setAbA = {
+            val a = positionNow()
+            abA = a
+            if (abB != null && abB!! <= a) abB = null
+            abLoop = false
+            ui.abA = a
+            ui.abB = abB
+            ui.abLoop = false
+            ui.hud = "A set at ${formatDuration(a)}"
+            ui.hudUntil = System.currentTimeMillis() + 1000
+        },
+        setAbB = {
+            val a = abA
+            val p = positionNow()
+            if (a == null) {
+                ui.hud = "Set A first"
+            } else if (p <= a + 300L) {
+                ui.hud = "B must be after A"
+            } else {
+                abB = p
+                abLoop = true
+                ui.abB = p
+                ui.abLoop = true
+                ui.hud = "A-B loop on"
+            }
+            ui.hudUntil = System.currentTimeMillis() + 1200
+        },
+        toggleAbLoop = {
+            if (abA != null && abB != null) {
+                abLoop = !abLoop
+                ui.abLoop = abLoop
+                ui.hud = if (abLoop) "A-B loop on" else "A-B loop off"
+            } else {
+                ui.hud = "Set A and B first"
+            }
+            ui.hudUntil = System.currentTimeMillis() + 1200
+        },
+        clearAb = {
+            abA = null
+            abB = null
+            abLoop = false
+            ui.abA = null
+            ui.abB = null
+            ui.abLoop = false
+            ui.hud = "A-B cleared"
+            ui.hudUntil = System.currentTimeMillis() + 900
+        },
+        screenshot = { takeScreenshot() }
     )
 
     private fun applyAspect(aspect: String) {

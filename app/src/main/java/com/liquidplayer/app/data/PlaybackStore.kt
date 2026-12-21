@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -45,6 +44,8 @@ class PlaybackStore(private val context: Context) {
         const val MIN_RESUME_MS = 4000L
         /** Points this close to the end are never used to wipe a saved resume position. */
         const val NEAR_END_MS = 3000L
+        /** Only the most recent entries are kept, so JSON serialization stays small and fast. */
+        const val MAX_ENTRIES = 300
 
         /**
          * One key per file, whichever way the uri arrived (content:// from MediaStore,
@@ -123,8 +124,17 @@ class PlaybackStore(private val context: Context) {
                 }
             }
         }
-        _entries.value = map
+        _entries.value = trim(map)
         loaded = true
+    }
+
+    /** Keeps only the [MAX_ENTRIES] most recently touched entries. */
+    private fun trim(map: Map<String, PlaybackEntry>): Map<String, PlaybackEntry> {
+        if (map.size <= MAX_ENTRIES) return map
+        val keep = map.values.sortedByDescending { it.updatedAt }.take(MAX_ENTRIES)
+        return LinkedHashMap<String, PlaybackEntry>().apply {
+            keep.forEach { put(it.uri, it) }
+        }
     }
 
     fun entryFor(uri: String): PlaybackEntry? =
@@ -193,8 +203,10 @@ class PlaybackStore(private val context: Context) {
             updatedAt = System.currentTimeMillis(),
             completed = completed
         )
-        _entries.value = _entries.value.toMutableMap().apply { put(key, entry) }
-        if (sync) flushBlocking() else scope.launch { flush() }
+        _entries.value = trim(_entries.value.toMutableMap().apply { put(key, entry) })
+        // Never block the caller (pause / stop / destroy used to runBlocking here and ANR on
+        // slow storage). The write is serialized on Dispatchers.IO by the Mutex in flush().
+        scope.launch { flush() }
     }
 
     fun clearPosition(uri: String) {
@@ -216,9 +228,12 @@ class PlaybackStore(private val context: Context) {
         scope.launch { flush() }
     }
 
-    /** Blocks until the current state is on disk. Used by pause / stop / destroy. */
+    /**
+     * Schedules an asynchronous flush. Kept for callers that used to ask for a blocking write:
+     * it no longer blocks the main thread, so pause / stop / destroy cannot ANR.
+     */
     fun flushBlocking() {
-        runCatching { runBlocking { flush() } }
+        scope.launch { flush() }
     }
 
     /** Most recently played first. */
@@ -229,7 +244,7 @@ class PlaybackStore(private val context: Context) {
 
     private suspend fun flush() = flushLock.withLock {
         val arr = JSONArray()
-        _entries.value.values.sortedByDescending { it.updatedAt }.forEach { e ->
+        _entries.value.values.sortedByDescending { it.updatedAt }.take(MAX_ENTRIES).forEach { e ->
             arr.put(
                 JSONObject().apply {
                     put("uri", e.uri)

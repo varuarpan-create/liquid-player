@@ -37,7 +37,11 @@ data class AppSettings(
     val sortOrder: SortOrder = SortOrder.DATE_ADDED,
     val sortAscending: Boolean = false,
     val loopSingle: Boolean = false,
-    val autoRefresh: Boolean = true
+    val autoRefresh: Boolean = true,
+    /** false: left = Volume, right = Brightness. true: left = Brightness, right = Volume. */
+    val swapGestureSides: Boolean = false,
+    /** Continue audio in a MediaSessionService with a notification when the app leaves foreground. */
+    val audioOnlyBackground: Boolean = false
 )
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "lp_settings")
@@ -70,6 +74,8 @@ class SettingsStore(private val context: Context) {
         val sortAsc = booleanPreferencesKey("sortAsc")
         val loop = booleanPreferencesKey("loop")
         val refresh = booleanPreferencesKey("refresh")
+        val swapSides = booleanPreferencesKey("swapSides")
+        val bgAudio = booleanPreferencesKey("bgAudio")
     }
 
     suspend fun preload() {
@@ -96,7 +102,9 @@ class SettingsStore(private val context: Context) {
             sortOrder = p[Keys.sort]?.let { runCatching { SortOrder.valueOf(it) }.getOrNull() } ?: d.sortOrder,
             sortAscending = p[Keys.sortAsc] ?: d.sortAscending,
             loopSingle = p[Keys.loop] ?: d.loopSingle,
-            autoRefresh = p[Keys.refresh] ?: d.autoRefresh
+            autoRefresh = p[Keys.refresh] ?: d.autoRefresh,
+            swapGestureSides = p[Keys.swapSides] ?: d.swapGestureSides,
+            audioOnlyBackground = p[Keys.bgAudio] ?: d.audioOnlyBackground
         )
         loaded = true
     }
@@ -130,6 +138,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.sortAsc] = s.sortAscending
             p[Keys.loop] = s.loopSingle
             p[Keys.refresh] = s.autoRefresh
+            p[Keys.swapSides] = s.swapGestureSides
+            p[Keys.bgAudio] = s.audioOnlyBackground
         }
     }
 
@@ -152,4 +162,6 @@ class SettingsStore(private val context: Context) {
     fun setSortAscending(v: Boolean) = update { it.copy(sortAscending = v) }
     fun setLoopSingle(v: Boolean) = update { it.copy(loopSingle = v) }
     fun setAutoRefresh(v: Boolean) = update { it.copy(autoRefresh = v) }
+    fun setSwapGestureSides(v: Boolean) = update { it.copy(swapGestureSides = v) }
+    fun setAudioOnlyBackground(v: Boolean) = update { it.copy(audioOnlyBackground = v) }
 }

@@ -1,101 +1,56 @@
 package com.liquidplayer.app.ui.player
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.ClosedCaption
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PictureInPictureAlt
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Replay
-import androidx.compose.material.icons.rounded.ScreenRotation
-import androidx.compose.material.icons.rounded.SkipNext
-import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Subtitles
-import androidx.compose.material.icons.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.Brightness6
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.liquidplayer.app.data.AppSettings
-import com.liquidplayer.app.data.PlaybackEntry
 import com.liquidplayer.app.data.formatDuration
 import com.liquidplayer.app.ui.components.ChipLabel
 import com.liquidplayer.app.ui.components.GlassCard
-import com.liquidplayer.app.ui.components.GlassIconButton
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.theme.LocalAccent
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
-import kotlinx.coroutines.coroutineScope
-import kotlin.math.abs
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
- * Player panels and inset helpers split out of PlayerUi.kt so the overlay file stays focused
- * on the gesture surface, HUD and transport controls.
+ * Player panels split out of PlayerUi.kt so the overlay file stays focused on the gesture
+ * surface, HUD and transport controls.
  */
 @Composable
 internal fun PlayerPanelCard(
@@ -109,7 +64,7 @@ internal fun PlayerPanelCard(
         shape = RoundedCornerShape(22.dp),
         contentPadding = 14.dp
     ) {
-        Column(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
             when (panel) {
                 PlayerPanel.SPEED -> {
                     Text("Playback speed", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
@@ -169,6 +124,159 @@ internal fun PlayerPanelCard(
                             TrackRow(track, accent.primary) { actions.selectText(track.id) }
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassPill(selected = true, onClick = { actions.addSubtitle() }) {
+                            ChipLabel("Add subtitle", true)
+                        }
+                        ui.externalSubtitleName?.let { name ->
+                            Text(
+                                name,
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Delay", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.width(2.dp))
+                        GlassPill(onClick = { actions.setSubtitleDelay(ui.subtitleDelaySec - 0.5f) }) {
+                            ChipLabel("-0.5s", false)
+                        }
+                        GlassPill(onClick = { actions.setSubtitleDelay(ui.subtitleDelaySec - 0.1f) }) {
+                            ChipLabel("-0.1s", false)
+                        }
+                        Text(
+                            String.format(java.util.Locale.US, "%+.1fs", ui.subtitleDelaySec),
+                            color = accent.primary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        GlassPill(onClick = { actions.setSubtitleDelay(ui.subtitleDelaySec + 0.1f) }) {
+                            ChipLabel("+0.1s", false)
+                        }
+                        GlassPill(onClick = { actions.setSubtitleDelay(ui.subtitleDelaySec + 0.5f) }) {
+                            ChipLabel("+0.5s", false)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text("Size", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        listOf("Small" to 0, "Normal" to 1, "Large" to 2, "Huge" to 3).forEach { (label, value) ->
+                            GlassPill(selected = ui.subtitleSizeIndex == value, onClick = { actions.setSubtitleSize(value) }) {
+                                ChipLabel(label, ui.subtitleSizeIndex == value)
+                            }
+                        }
+                    }
+                }
+                PlayerPanel.AUDIO -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Text("Volume boost", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text("${ui.boostPercent}%", color = accent.primary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Slider(
+                        value = ui.boostPercent.toFloat(),
+                        onValueChange = { actions.setBoost(it.roundToInt()) },
+                        valueRange = 100f..200f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = accent.primary,
+                            activeTrackColor = accent.primary,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.18f)
+                        )
+                    )
+                    Text(
+                        if (ui.boostPercent <= 100) "Off (normal volume)" else "Boosts quiet audio. High boost can distort loud scenes.",
+                        color = TextSecondary,
+                        fontSize = 10.5.sp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("5-band equalizer", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        AudioEffects.PRESETS.filter { it != "Custom" }.forEach { preset ->
+                            GlassPill(selected = ui.eqPreset == preset, onClick = { actions.setEqPreset(preset) }) {
+                                ChipLabel(preset.substringBefore(" /"), ui.eqPreset == preset)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    AudioEffects.BAND_LABELS.forEachIndexed { index, label ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("${label}Hz", color = TextSecondary, fontSize = 10.5.sp, modifier = Modifier.width(42.dp))
+                            Slider(
+                                value = ui.eqLevels.getOrElse(index) { 0f },
+                                onValueChange = { actions.setEqBand(index, it) },
+                                valueRange = -15f..15f,
+                                modifier = Modifier.weight(1f).height(30.dp),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = accent.primary,
+                                    activeTrackColor = accent.primary,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.14f)
+                                )
+                            )
+                            Text(
+                                String.format(java.util.Locale.US, "%+.0f", ui.eqLevels.getOrElse(index) { 0f }),
+                                color = TextSecondary,
+                                fontSize = 10.5.sp,
+                                modifier = Modifier.width(28.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        if (ui.eqPreset == "Custom") "Preset: Custom" else "Preset: ${ui.eqPreset}",
+                        color = TextSecondary,
+                        fontSize = 10.5.sp
+                    )
+                }
+                PlayerPanel.TOOLS -> {
+                    Text("Sleep timer", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        listOf(0 to "Off", 15 to "15m", 30 to "30m", 45 to "45m", 60 to "60m").forEach { (mins, label) ->
+                            GlassPill(
+                                selected = !ui.sleepTimerEndOfVideo &&
+                                    ((mins == 0 && ui.sleepTimerLabel == null) ||
+                                        (ui.sleepTimerLabel != null && ui.sleepTimerLabel!!.startsWith(label))),
+                                onClick = { actions.setSleepTimer(mins) }
+                            ) { ChipLabel(label, false) }
+                        }
+                        GlassPill(selected = ui.sleepTimerEndOfVideo, onClick = { actions.setSleepEndOfVideo() }) {
+                            ChipLabel("End of video", ui.sleepTimerEndOfVideo)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        ui.sleepTimerLabel ?: "Player pauses when the timer ends",
+                        color = if (ui.sleepTimerLabel != null) accent.primary else TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text("A–B repeat", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        GlassPill(selected = ui.abA != null, onClick = { actions.setAbA() }) {
+                            ChipLabel("Set A", ui.abA != null)
+                        }
+                        GlassPill(selected = ui.abB != null, onClick = { actions.setAbB() }) {
+                            ChipLabel("Set B", ui.abB != null)
+                        }
+                        GlassPill(selected = ui.abLoop, onClick = { actions.toggleAbLoop() }) {
+                            ChipLabel(if (ui.abLoop) "Loop ON" else "Loop OFF", ui.abLoop)
+                        }
+                        GlassPill(onClick = { actions.clearAb() }) {
+                            ChipLabel("Clear", false)
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "A: ${ui.abA?.let { formatDuration(it) } ?: "--"}   B: ${ui.abB?.let { formatDuration(it) } ?: "--"}",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
                 }
                 PlayerPanel.NONE -> Unit
             }

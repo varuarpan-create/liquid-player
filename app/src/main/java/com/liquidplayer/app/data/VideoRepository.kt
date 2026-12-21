@@ -10,7 +10,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +24,11 @@ import kotlinx.coroutines.withContext
  * MediaStore API, so no MANAGE_EXTERNAL_STORAGE or path-based access is used.
  */
 class VideoRepository(private val context: Context) {
+
+    companion object {
+        /** Bulk copies/dl downloads fire many MediaStore changes; scan once after they settle. */
+        private const val OBSERVER_DEBOUNCE_MS = 400L
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _videos = MutableStateFlow<List<VideoItem>>(emptyList())
@@ -35,22 +42,30 @@ class VideoRepository(private val context: Context) {
 
     private var observer: ContentObserver? = null
     private var observing = false
+    private var debounceJob: Job? = null
 
-    private val projection = arrayOf(
-        MediaStore.Video.Media._ID,
-        MediaStore.Video.Media.DISPLAY_NAME,
-        MediaStore.Video.Media.TITLE,
-        MediaStore.Video.Media.BUCKET_ID,
-        MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-        MediaStore.Video.Media.RELATIVE_PATH,
-        MediaStore.Video.Media.DURATION,
-        MediaStore.Video.Media.SIZE,
-        MediaStore.Video.Media.DATE_ADDED,
-        MediaStore.Video.Media.DATE_MODIFIED,
-        MediaStore.Video.Media.WIDTH,
-        MediaStore.Video.Media.HEIGHT,
-        MediaStore.Video.Media.MIME_TYPE
-    )
+    /**
+     * RELATIVE_PATH was added to MediaStore in API 29 (Android 10). Asking for it on Android
+     * 7-9 throws IllegalArgumentException / breaks the query, so only include it on Q+.
+     */
+    private val projection: Array<String>
+        get() = buildList {
+            add(MediaStore.Video.Media._ID)
+            add(MediaStore.Video.Media.DISPLAY_NAME)
+            add(MediaStore.Video.Media.TITLE)
+            add(MediaStore.Video.Media.BUCKET_ID)
+            add(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Video.Media.RELATIVE_PATH)
+            }
+            add(MediaStore.Video.Media.DURATION)
+            add(MediaStore.Video.Media.SIZE)
+            add(MediaStore.Video.Media.DATE_ADDED)
+            add(MediaStore.Video.Media.DATE_MODIFIED)
+            add(MediaStore.Video.Media.WIDTH)
+            add(MediaStore.Video.Media.HEIGHT)
+            add(MediaStore.Video.Media.MIME_TYPE)
+        }.toTypedArray()
 
     fun startObserving() {
         if (observing) return
@@ -62,14 +77,25 @@ class VideoRepository(private val context: Context) {
         }
         val o = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
-                refresh()
+                scheduleDebouncedRefresh()
             }
         }
         runCatching { context.contentResolver.registerContentObserver(uri, true, o) }
         observer = o
     }
 
+    /** Coalesces a burst of MediaStore changes into one scan 400 ms after the last event. */
+    private fun scheduleDebouncedRefresh() {
+        debounceJob?.cancel()
+        debounceJob = scope.launch {
+            delay(OBSERVER_DEBOUNCE_MS)
+            load()
+        }
+    }
+
     fun stopObserving() {
+        debounceJob?.cancel()
+        debounceJob = null
         observer?.let { runCatching { context.contentResolver.unregisterContentObserver(it) } }
         observer = null
         observing = false
@@ -96,7 +122,12 @@ class VideoRepository(private val context: Context) {
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.TITLE)
                 val bucketCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
                 val bucketNameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
-                val pathCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH)
+                // Safe read: -1 on Android 7-9 where the column does not exist.
+                val pathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    c.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+                } else {
+                    -1
+                }
                 val durCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
                 val sizeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
                 val addedCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
@@ -110,8 +141,9 @@ class VideoRepository(private val context: Context) {
                     val display = c.getString(nameCol) ?: "video_$id"
                     val title = c.getString(titleCol) ?: display.substringBeforeLast('.')
                     val bucketId = c.getLong(bucketCol)
+                    val path = if (pathCol >= 0) c.getString(pathCol) ?: "" else ""
                     val bucketName = c.getString(bucketNameCol)
-                        ?: c.getString(pathCol)?.trimEnd('/')?.substringAfterLast('/')
+                        ?: path.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
                         ?: "Videos"
                     result.add(
                         VideoItem(
@@ -121,7 +153,7 @@ class VideoRepository(private val context: Context) {
                             title = title.ifBlank { display },
                             folderId = bucketId,
                             folderName = bucketName.ifBlank { "Videos" },
-                            relativePath = c.getString(pathCol) ?: "",
+                            relativePath = path,
                             durationMs = c.getLong(durCol),
                             sizeBytes = c.getLong(sizeCol),
                             dateAddedSec = c.getLong(addedCol),
