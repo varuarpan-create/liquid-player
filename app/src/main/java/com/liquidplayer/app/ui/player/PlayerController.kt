@@ -21,6 +21,8 @@ object PlayerController {
 
     const val MIN_RESUME_MS = PlaybackStore.MIN_RESUME_MS
     const val NEAR_END_MS = PlaybackStore.NEAR_END_MS
+    /** Saved points at or past this share of the duration restart from the beginning. */
+    const val NEAR_END_FRACTION = 0.95
 
     fun canonicalKey(uri: String): String = PlaybackStore.canonicalKey(uri)
 
@@ -36,6 +38,9 @@ object PlayerController {
         if (startFromZero || entry == null || entry.completed) return ResumeDecision(ResumeAction.START, 0L, true)
         if (mode == ResumeMode.NEVER || mode == ResumeMode.ALWAYS_RESTART) return ResumeDecision(ResumeAction.START, 0L, true)
         if (entry.positionMs < MIN_RESUME_MS) return ResumeDecision(ResumeAction.START, 0L, true)
+        if (entry.durationMs > 0L && entry.positionMs >= (entry.durationMs * NEAR_END_FRACTION).toLong()) {
+            return ResumeDecision(ResumeAction.START, 0L, true)
+        }
         if (entry.durationMs > 0L && entry.positionMs >= entry.durationMs - NEAR_END_MS) {
             return ResumeDecision(ResumeAction.START, 0L, true)
         }

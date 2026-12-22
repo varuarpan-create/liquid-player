@@ -1,7 +1,9 @@
 package com.liquidplayer.app.ui.vault
 
+import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -31,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.liquidplayer.app.LiquidApp
 import com.liquidplayer.app.data.PlaybackStore
@@ -80,6 +86,28 @@ fun PrivateFolderScreen(app: LiquidApp, onBack: () -> Unit) {
     var actionTarget by remember { mutableStateOf<VideoItem?>(null) }
 
     BackHandler { onBack() }
+
+    // Block screenshots and the Recents thumbnail while the private folder is on screen.
+    DisposableEffect(Unit) {
+        val window = findActivity(context)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
+
+    // Lock the vault again as soon as the app goes to the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                unlocked = false
+                pinInput = ""
+                firstPin = null
+                error = null
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val hiddenVideos = remember(videos, hidden) {
         videos.filter { hidden.contains(PlaybackStore.canonicalKey(it.uri.toString())) }
@@ -317,6 +345,15 @@ private fun findFragmentActivity(context: Context): FragmentActivity? {
     var c: Context? = context
     while (c is ContextWrapper) {
         if (c is FragmentActivity) return c
+        c = c.baseContext
+    }
+    return null
+}
+
+private fun findActivity(context: Context): Activity? {
+    var c: Context? = context
+    while (c is ContextWrapper) {
+        if (c is Activity) return c
         c = c.baseContext
     }
     return null

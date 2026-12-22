@@ -220,11 +220,23 @@ class SubtitleManager(
             3 -> 26f
             else -> 17f
         }
+        val textColor = when (s.subtitleColorIndex) {
+            1 -> 0xFFFFE066.toInt()
+            2 -> 0xFF7CE8FF.toInt()
+            3 -> 0xFF9CFF9A.toInt()
+            else -> android.graphics.Color.WHITE
+        }
+        val edgeType = when (s.subtitleEdgeIndex) {
+            0 -> CaptionStyleCompat.EDGE_TYPE_NONE
+            2 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+            else -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        }
+        val bgAlpha = (s.subtitleBgOpacity.coerceIn(0, 100) * 255 + 50) / 100
         val style = CaptionStyleCompat(
-            android.graphics.Color.WHITE,
-            android.graphics.Color.argb(150, 0, 0, 0),
+            textColor,
+            android.graphics.Color.argb(bgAlpha, 0, 0, 0),
             android.graphics.Color.TRANSPARENT,
-            CaptionStyleCompat.EDGE_TYPE_NONE,
+            edgeType,
             android.graphics.Color.BLACK,
             null
         )

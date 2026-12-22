@@ -88,7 +88,7 @@ object ExternalSubtitles {
         }
     }
 
-    private fun shiftClockTimes(text: String, delaySec: Float, srtComma: Boolean, ass: Boolean): String {
+    internal fun shiftClockTimes(text: String, delaySec: Float, srtComma: Boolean, ass: Boolean): String {
         val offsetMs = (delaySec * 1000).toLong()
         // 00:00:01,000 or 00:00:01.000
         val regex = Regex("(\\d{1,2}):(\\d{2}):(\\d{2})[,.](\\d{3})")
@@ -107,10 +107,10 @@ object ExternalSubtitles {
         }
     }
 
-    private fun shiftAssTimes(text: String, delaySec: Float): String {
+    internal fun shiftAssTimes(text: String, delaySec: Float): String {
         val offsetCs = (delaySec * 100).toLong()
         // ASS timestamps: H:MM:SS.cc, only inside Dialogue: lines.
-        val lineRegex = Regex("(?m)^(Dialogue:[^,]*,[^,]*,[^,]*),\\s*(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),\\s*(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),(.*)$")
+        val lineRegex = Regex("(?m)^(Dialogue:[^,]*),\\s*(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),\\s*(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2}),(.*)$")
         val timeRegex = Regex("(\\d+):(\\d{2}):(\\d{2})\\.(\\d{2})")
         return lineRegex.replace(text) { m ->
             val converted = timeRegex.replace(m.value) { t ->

@@ -244,6 +244,30 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                         selected = settings.subtitleSizeIndex,
                         onSelect = { app.settings.setSubtitleSize(it) }
                     )
+                    Divider()
+                    ChipsRow(
+                        title = "Subtitle color",
+                        subtitle = null,
+                        options = listOf("White" to 0, "Yellow" to 1, "Cyan" to 2, "Green" to 3),
+                        selected = settings.subtitleColorIndex,
+                        onSelect = { app.settings.setSubtitleColor(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Text edge",
+                        subtitle = null,
+                        options = listOf("None" to 0, "Outline" to 1, "Drop shadow" to 2),
+                        selected = settings.subtitleEdgeIndex,
+                        onSelect = { app.settings.setSubtitleEdge(it) }
+                    )
+                    Divider()
+                    ChipsRow(
+                        title = "Background opacity",
+                        subtitle = null,
+                        options = listOf("0%" to 0, "30%" to 30, "60%" to 60, "80%" to 80, "100%" to 100),
+                        selected = settings.subtitleBgOpacity,
+                        onSelect = { app.settings.setSubtitleBgOpacity(it) }
+                    )
                 }
             }
 

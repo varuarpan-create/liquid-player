@@ -29,6 +29,12 @@ data class AppSettings(
     val accentIndex: Int = 0,
     val subtitlesEnabled: Boolean = true,
     val subtitleSizeIndex: Int = 1,
+    /** 0 = White, 1 = Yellow, 2 = Cyan, 3 = Green. */
+    val subtitleColorIndex: Int = 0,
+    /** 0 = None, 1 = Outline, 2 = Drop shadow. */
+    val subtitleEdgeIndex: Int = 1,
+    /** Subtitle background opacity in percent (0..100). */
+    val subtitleBgOpacity: Int = 60,
     val gesturesEnabled: Boolean = true,
     val brightnessGesture: Boolean = true,
     val volumeGesture: Boolean = true,
@@ -65,6 +71,9 @@ class SettingsStore(private val context: Context) {
         val accent = intPreferencesKey("accent")
         val subs = booleanPreferencesKey("subs")
         val subSize = intPreferencesKey("subSize")
+        val subColor = intPreferencesKey("subColor")
+        val subEdge = intPreferencesKey("subEdge")
+        val subBg = intPreferencesKey("subBg")
         val gestures = booleanPreferencesKey("gestures")
         val bright = booleanPreferencesKey("bright")
         val vol = booleanPreferencesKey("vol")
@@ -94,6 +103,9 @@ class SettingsStore(private val context: Context) {
             accentIndex = p[Keys.accent] ?: d.accentIndex,
             subtitlesEnabled = p[Keys.subs] ?: d.subtitlesEnabled,
             subtitleSizeIndex = p[Keys.subSize] ?: d.subtitleSizeIndex,
+            subtitleColorIndex = p[Keys.subColor] ?: d.subtitleColorIndex,
+            subtitleEdgeIndex = p[Keys.subEdge] ?: d.subtitleEdgeIndex,
+            subtitleBgOpacity = p[Keys.subBg] ?: d.subtitleBgOpacity,
             gesturesEnabled = p[Keys.gestures] ?: d.gesturesEnabled,
             brightnessGesture = p[Keys.bright] ?: d.brightnessGesture,
             volumeGesture = p[Keys.vol] ?: d.volumeGesture,
@@ -129,6 +141,9 @@ class SettingsStore(private val context: Context) {
             p[Keys.accent] = s.accentIndex
             p[Keys.subs] = s.subtitlesEnabled
             p[Keys.subSize] = s.subtitleSizeIndex
+            p[Keys.subColor] = s.subtitleColorIndex
+            p[Keys.subEdge] = s.subtitleEdgeIndex
+            p[Keys.subBg] = s.subtitleBgOpacity
             p[Keys.gestures] = s.gesturesEnabled
             p[Keys.bright] = s.brightnessGesture
             p[Keys.vol] = s.volumeGesture
@@ -153,6 +168,9 @@ class SettingsStore(private val context: Context) {
     fun setAccent(v: Int) = update { it.copy(accentIndex = v) }
     fun setSubtitles(v: Boolean) = update { it.copy(subtitlesEnabled = v) }
     fun setSubtitleSize(v: Int) = update { it.copy(subtitleSizeIndex = v) }
+    fun setSubtitleColor(v: Int) = update { it.copy(subtitleColorIndex = v.coerceIn(0, 3)) }
+    fun setSubtitleEdge(v: Int) = update { it.copy(subtitleEdgeIndex = v.coerceIn(0, 2)) }
+    fun setSubtitleBgOpacity(v: Int) = update { it.copy(subtitleBgOpacity = v.coerceIn(0, 100)) }
     fun setGestures(v: Boolean) = update { it.copy(gesturesEnabled = v) }
     fun setBrightnessGesture(v: Boolean) = update { it.copy(brightnessGesture = v) }
     fun setVolumeGesture(v: Boolean) = update { it.copy(volumeGesture = v) }
