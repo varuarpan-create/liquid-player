@@ -3,7 +3,7 @@
 A premium AMOLED "liquid glass" video player for Android. Kotlin, Jetpack Compose, Media3
 (ExoPlayer) with an embedded LibVLC engine. Video only: no music features and no playlist tab.
 
-Version 2.2, versionCode 20. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
+Version 2.4, versionCode 21. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
 `targetSdk 35`.
 
 ## Build
@@ -132,7 +132,18 @@ app/src/main/java/com/liquidplayer/app/
 - Continue Watching row at the top of the library shows the most recent unfinished videos with
   their progress bars, plus a Folders jump button and a draggable fast-scroll rail.
 
-## v2.2 changelog
+## v2.4 changelog
+
+- Private folder: `FLAG_SECURE` blocks screenshots and the Recents preview while it is open;
+  the vault locks again when the app goes to the background.
+- Smart resume: saved points at or past 95% of the video duration restart from 0.
+- Subtitle styling: color (White, Yellow, Cyan, Green), text edge (None, Outline, Drop shadow)
+  and background opacity (0-100%) settings, applied to ExoPlayer subtitles.
+- Fixed ASS subtitle delay shifting for standard `Dialogue:` lines.
+- Added JVM unit tests for resume decisions and subtitle time shifting, plus a GitHub Actions
+  CI workflow that runs unit tests and builds the debug APK.
+
+## v2.2 changelog (previous)
 
 - `PlaybackService`: starts with `ContextCompat.startForegroundService`, handles `ACTION_STOP`
   (stops playback and removes the foreground notification), pauses/stops in `onTaskRemoved`
