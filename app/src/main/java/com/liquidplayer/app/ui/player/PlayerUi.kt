@@ -3,7 +3,9 @@ package com.liquidplayer.app.ui.player
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -86,6 +88,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -102,9 +105,10 @@ import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassIconButton
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.LocalReducedMotion
+import com.liquidplayer.app.ui.theme.Motion
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
-import com.liquidplayer.app.ui.theme.crispSpring
 import kotlinx.coroutines.coroutineScope
 import kotlin.math.abs
 import kotlinx.coroutines.delay
@@ -181,6 +185,14 @@ class PlayerUiState {
         }
     var hideAt by mutableStateOf(0L)
     var seekDeltaSec by mutableStateOf(0)
+    /** Double-tap seek ripple token: increments on every tap so the badge pops each time. */
+    var tapSeekSeq by mutableStateOf(0)
+    /** -1 = back, +1 = forward for the latest double tap. */
+    var tapSeekDir by mutableStateOf(0)
+    /** Accumulated double-tap seek amount in seconds (+10, +20, +30...). */
+    var tapSeekTotalSec by mutableStateOf(0)
+    /** Increments when zoom crosses past 1x or is reset, to bounce the reset pill. */
+    var zoomPulseSeq by mutableStateOf(0)
     var audioTracks: List<TrackOption> by mutableStateOf(emptyList())
     var textTracks: List<TrackOption> by mutableStateOf(emptyList())
     var subtitlesEnabled by mutableStateOf(true)
@@ -202,6 +214,8 @@ class PlayerActions(
     val togglePlay: () -> Unit,
     val seekTo: (Long) -> Unit,
     val seekBy: (Long) -> Unit,
+    /** Double-tap seek: -1 = back, +1 = forward. Repeated taps accumulate (10s, 20s, 30s). */
+    val doubleTapSeek: (Int) -> Unit,
     val setSpeed: (Float) -> Unit,
     val setAspect: (String) -> Unit,
     val cycleAspect: () -> Unit,
@@ -251,6 +265,8 @@ fun BoxScope.PlayerOverlay(
     onBack: () -> Unit
 ) {
     val accent = LocalAccent.current
+    val reduced = LocalReducedMotion.current
+    val density = LocalDensity.current
     var dragPos by remember { mutableStateOf(-1L) }
     // Keeps the last open panel on screen while its exit animation plays (ui.panel is already NONE).
     var lastPanel by remember { mutableStateOf(PlayerPanel.NONE) }
@@ -281,8 +297,8 @@ fun BoxScope.PlayerOverlay(
                     onDoubleTap = { offset ->
                         val third = size.width / 3f
                         when {
-                            offset.x < third -> actions.seekBy(-settings.seekSeconds * 1000L)
-                            offset.x > third * 2 -> actions.seekBy(settings.seekSeconds * 1000L)
+                            offset.x < third -> actions.doubleTapSeek(-1)
+                            offset.x > third * 2 -> actions.doubleTapSeek(1)
                             else -> actions.togglePlay()
                         }
                         actions.showControls()
@@ -421,22 +437,53 @@ fun BoxScope.PlayerOverlay(
             }
     )
 
-    // ------- seek preview HUD
-    if (ui.seekDeltaSec != 0) {
-        Box(
-            Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
+    // ------- seek preview HUD (floating time with horizontal momentum tilt)
+    val seeking = ui.seekDeltaSec != 0
+    var lastSeekDelta by remember { mutableStateOf(0) }
+    var lastSeekPos by remember { mutableStateOf(0L) }
+    SideEffect {
+        if (seeking) {
+            lastSeekDelta = ui.seekDeltaSec
+            lastSeekPos = dragPos
+        }
+    }
+    val scrubTilt by animateFloatAsState(
+        targetValue = (lastSeekDelta.coerceIn(-60, 60) / 60f) * 5f,
+        animationSpec = if (reduced) tween(0) else Motion.LiquidSpring,
+        label = "scrubTilt"
+    )
+    val scrubShiftDp by animateFloatAsState(
+        targetValue = lastSeekDelta.coerceIn(-60, 60) * 0.55f,
+        animationSpec = Motion.snapSpring(),
+        label = "scrubShift"
+    )
+    val scrubEnterMs = Motion.duration(90, reduced)
+    val scrubExitMs = Motion.duration(80, reduced)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        AnimatedVisibility(
+            visible = seeking,
+            enter = fadeIn(tween(scrubEnterMs, easing = Motion.EnterEase)) +
+                scaleIn(initialScale = 0.9f, animationSpec = Motion.enterTween(scrubEnterMs)),
+            exit = fadeOut(tween(scrubExitMs, easing = Motion.ExitEase)) +
+                scaleOut(targetScale = 0.92f, animationSpec = Motion.exitTween(scrubExitMs))
         ) {
-            GlassCard(shape = RoundedCornerShape(18.dp), contentPadding = 16.dp) {
+            GlassCard(
+                modifier = Modifier.graphicsLayer {
+                    rotationZ = scrubTilt
+                    translationX = with(density) { scrubShiftDp.dp.toPx() }
+                },
+                shape = RoundedCornerShape(18.dp),
+                contentPadding = 16.dp
+            ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        "${formatDuration(dragPos.coerceAtLeast(0L))}",
+                        formatDuration(lastSeekPos.coerceAtLeast(0L)),
                         color = TextPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        "${if (ui.seekDeltaSec > 0) "+" else ""}${ui.seekDeltaSec}s",
+                        "${if (lastSeekDelta > 0) "+" else ""}${lastSeekDelta}s",
                         color = accent.primary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
@@ -449,18 +496,17 @@ fun BoxScope.PlayerOverlay(
         }
     }
 
-    // ------- live gesture HUD (brightness / volume bar, or a plain readout)
+    // ------- signature double-tap seek ripple + cumulative badge
+    DoubleTapSeekOverlay(ui)
+    // ------- long-press speed capsule
+    SpeedBoostCapsule(ui.boosting, settings.longPressSpeed)
+
+    // ------- live gesture HUD (vertical liquid capsule for levels, compact pill for text)
     GestureHud(ui)
 
     // ------- locked state
     if (ui.locked) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-            Box(Modifier.padding(end = 18.dp)) {
-                GlassIconButton(onClick = { actions.toggleLock() }, size = 46.dp) {
-                    Icon(Icons.Rounded.Lock, null, tint = accent.primary, modifier = Modifier.size(20.dp))
-                }
-            }
-        }
+        LockedOverlay(actions)
         return
     }
 
@@ -546,10 +592,34 @@ fun BoxScope.PlayerOverlay(
         }
     }
 
+    // ------- panel backdrop dim (fades 0 -> 0.45 behind the glass panels)
+    PanelDim(visible = ui.panel != PlayerPanel.NONE, onDismiss = { ui.panel = PlayerPanel.NONE })
+
     // ------- controls
     val controlsShown = ui.controlsVisible && ui.error == null
     val topOrigin = TransformOrigin(0.5f, 0f)
     val bottomOrigin = TransformOrigin(0.5f, 1f)
+    val centerOrigin = TransformOrigin(0.5f, 0.5f)
+    val enterMs = Motion.duration(130, reduced)
+    val exitMs = Motion.duration(100, reduced)
+    val barOffset = with(density) { 18.dp.roundToPx() }
+    // Instant controls reveal: 130 ms enter / 100 ms exit, 18 dp slide, 0.98 -> 1 scale.
+    fun controlsEnterFor(origin: TransformOrigin, offset: Int): EnterTransition =
+        fadeIn(tween(enterMs, easing = Motion.EnterEase)) +
+            scaleIn(
+                initialScale = 0.98f,
+                animationSpec = tween(enterMs, easing = Motion.EnterEase),
+                transformOrigin = origin
+            ) +
+            slideInVertically(tween(enterMs, easing = Motion.EnterEase)) { offset }
+    fun controlsExitFor(origin: TransformOrigin, offset: Int): ExitTransition =
+        fadeOut(tween(exitMs, easing = Motion.ExitEase)) +
+            scaleOut(
+                targetScale = 0.98f,
+                animationSpec = tween(exitMs, easing = Motion.ExitEase),
+                transformOrigin = origin
+            ) +
+            slideOutVertically(tween(exitMs, easing = Motion.ExitEase)) { offset }
 
     // Scrims are drawn instantly, never alpha-animated: no full-screen layer is redrawn while
     // the video is playing, which keeps frame pacing steady on API 29 devices.
@@ -580,8 +650,8 @@ fun BoxScope.PlayerOverlay(
     // top bar: compact animated layer (spring scale/translation + short alpha)
     AnimatedVisibility(
         visible = controlsShown,
-        enter = controlsEnter(topOrigin),
-        exit = controlsExit(topOrigin),
+        enter = controlsEnterFor(topOrigin, -barOffset),
+        exit = controlsExitFor(topOrigin, -barOffset),
         modifier = Modifier.align(Alignment.TopCenter)
     ) {
         Box {
@@ -614,10 +684,6 @@ fun BoxScope.PlayerOverlay(
                     }
                     if (sub.isNotBlank()) Text(sub, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (ui.boosting) {
-                    GlassPill(selected = true) { ChipLabel("${settings.longPressSpeed}x", true) }
-                    Spacer(Modifier.width(8.dp))
-                }
                 GlassIconButton(onClick = { actions.pip() }, size = 36.dp) {
                     Icon(Icons.Rounded.PictureInPictureAlt, "Picture in picture", tint = TextPrimary, modifier = Modifier.size(17.dp))
                 }
@@ -639,8 +705,8 @@ fun BoxScope.PlayerOverlay(
     // center transport: crisp spring entry, orange play/pause accent
     AnimatedVisibility(
         visible = controlsShown,
-        enter = controlsEnter(),
-        exit = controlsExit(),
+        enter = controlsEnterFor(centerOrigin, 0),
+        exit = controlsExitFor(centerOrigin, 0),
         modifier = Modifier.align(Alignment.Center)
     ) {
         Row(
@@ -653,25 +719,7 @@ fun BoxScope.PlayerOverlay(
                     }
                 }
                 GlassIconButton(onClick = { actions.togglePlay() }, size = 66.dp) {
-                    if (ui.isBuffering) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            color = accent.primary,
-                            strokeWidth = 2.dp
-                        )
-                    } else {
-                        val scale by animateFloatAsState(
-                            targetValue = if (ui.isPlaying) 1f else 1.08f,
-                            animationSpec = crispSpring(),
-                            label = "playScale"
-                        )
-                        Icon(
-                            if (ui.ended) Icons.Rounded.Replay else if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            "Play or pause",
-                            tint = accent.primary,
-                            modifier = Modifier.size(30.dp).graphicsLayer { scaleX = scale; scaleY = scale }
-                        )
-                    }
+                    PlayPauseIcon(ui)
                 }
                 if (ui.total > 1) {
                     GlassIconButton(onClick = { actions.next() }, size = 42.dp) {
@@ -684,8 +732,8 @@ fun BoxScope.PlayerOverlay(
     // bottom bar + animated sheet panel
     AnimatedVisibility(
         visible = controlsShown,
-        enter = controlsEnter(bottomOrigin),
-        exit = controlsExit(bottomOrigin),
+        enter = controlsEnterFor(bottomOrigin, barOffset),
+        exit = controlsExitFor(bottomOrigin, barOffset),
         modifier = Modifier.align(Alignment.BottomCenter)
     ) {
         Box {
@@ -786,23 +834,49 @@ fun BoxScope.PlayerOverlay(
                     GlassPill(onClick = { actions.rotate() }) {
                         Icon(Icons.Rounded.ScreenRotation, null, tint = TextPrimary, modifier = Modifier.size(15.dp))
                     }
-                    if (ui.zoom > 1f) {
-                        GlassPill(onClick = { actions.resetZoom() }) {
-                            Text("${"%.1f".format(ui.zoom)}x", color = accent.primary, fontSize = 12.sp)
+                    AnimatedVisibility(
+                        visible = ui.zoom > 1f,
+                        enter = fadeIn(tween(Motion.duration(Motion.Instant, reduced), easing = Motion.EnterEase)) +
+                            scaleIn(initialScale = 0.6f, animationSpec = Motion.LiquidSpring),
+                        exit = fadeOut(tween(Motion.duration(Motion.Instant, reduced), easing = Motion.ExitEase)) +
+                            scaleOut(targetScale = 0.8f, animationSpec = Motion.exitTween(Motion.duration(Motion.Instant, reduced)))
+                    ) {
+                        val zoomPop = remember { Animatable(1f) }
+                        LaunchedEffect(ui.zoomPulseSeq, ui.zoom > 1f) {
+                            if (!reduced && ui.zoom > 1f) {
+                                zoomPop.snapTo(0.76f)
+                                zoomPop.animateTo(1f, Motion.LiquidSpring)
+                            }
+                        }
+                        Box(
+                            Modifier.graphicsLayer {
+                                scaleX = zoomPop.value
+                                scaleY = zoomPop.value
+                            }
+                        ) {
+                            GlassPill(onClick = { actions.resetZoom() }) {
+                                Text("${"%.1f".format(ui.zoom)}x", color = accent.primary, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
 
                 AnimatedVisibility(
                     visible = ui.panel != PlayerPanel.NONE,
-                    enter = fadeIn(tween(90)) +
-                        scaleIn(initialScale = 0.94f, animationSpec = crispSpring(), transformOrigin = bottomOrigin) +
-                        slideInVertically(animationSpec = crispSpring()) { it / 5 },
-                    exit = fadeOut(tween(140)) +
-                        scaleOut(targetScale = 0.96f, animationSpec = tween(140), transformOrigin = bottomOrigin) +
-                        slideOutVertically(tween(140)) { it / 8 }
+                    enter = fadeIn(tween(Motion.duration(170, reduced), easing = Motion.EnterEase)) +
+                        slideInVertically(
+                            tween(Motion.duration(170, reduced), easing = Motion.EnterEase)
+                        ) { it },
+                    exit = fadeOut(tween(Motion.duration(130, reduced), easing = Motion.ExitEase)) +
+                        slideOutVertically(
+                            tween(Motion.duration(130, reduced), easing = Motion.ExitEase)
+                        ) { it }
                 ) {
-                    Box(Modifier.padding(top = 10.dp)) {
+                    Box(
+                        Modifier
+                            .padding(top = 10.dp)
+                            .panelSwipeToDismiss { ui.panel = PlayerPanel.NONE }
+                    ) {
                         PlayerPanelCard(ui = ui, actions = actions, panel = displayPanel)
                     }
                 }
@@ -810,20 +884,6 @@ fun BoxScope.PlayerOverlay(
         }
     }
 }
-
-/**
- * Fast, spring-backed reveal for control groups. Uses Compose's graphics-layer transitions
- * (alpha + scale + a few dp of translation); layout size never animates.
- */
-private fun controlsEnter(origin: TransformOrigin = TransformOrigin(0.5f, 0.5f)): EnterTransition =
-    fadeIn(tween(80)) +
-        scaleIn(initialScale = 0.94f, animationSpec = crispSpring(), transformOrigin = origin) +
-        slideInVertically(animationSpec = crispSpring()) { it / 12 }
-
-private fun controlsExit(origin: TransformOrigin = TransformOrigin(0.5f, 0.5f)): ExitTransition =
-    fadeOut(tween(140)) +
-        scaleOut(targetScale = 0.97f, animationSpec = tween(140), transformOrigin = origin) +
-        slideOutVertically(tween(140)) { it / 16 }
 
 /**
  * Gesture readout isolated from [PlayerOverlay]. Only this small composable reads [ui.hud],
@@ -835,6 +895,7 @@ private fun controlsExit(origin: TransformOrigin = TransformOrigin(0.5f, 0.5f)):
 @Composable
 private fun GestureHud(ui: PlayerUiState) {
     val accent = LocalAccent.current
+    val reduced = LocalReducedMotion.current
     val hud = ui.hud
     var lastHud by remember { mutableStateOf<String?>(null) }
     var lastKind by remember { mutableStateOf(HudKind.TEXT) }
@@ -857,21 +918,115 @@ private fun GestureHud(ui: PlayerUiState) {
 
     val levelKind = displayKind == HudKind.VOLUME || displayKind == HudKind.BRIGHTNESS
     val seekKind = displayKind == HudKind.SEEK
+    val visible = hud != null
     val level by animateFloatAsState(
         targetValue = ui.hudLevel.coerceIn(0f, 1f),
-        animationSpec = crispSpring(),
+        animationSpec = if (reduced) tween(0) else spring(dampingRatio = 0.78f, stiffness = 560f),
         label = "gestureLevel"
     )
+    // Spring width expansion while a level drag is active (graphicsLayer scale, not layout).
+    val expand by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.84f,
+        animationSpec = if (reduced) tween(0) else Motion.LiquidSpring,
+        label = "gestureExpand"
+    )
+    val enterMs = Motion.duration(130, reduced)
+    val exitMs = Motion.duration(110, reduced)
+    val capsuleShape = RoundedCornerShape(24.dp)
 
     // Transparent positioning container only: it draws no scrim and consumes no touches, so the
     // video stays fully visible while the gesture readout is on screen.
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    Box(Modifier.fillMaxSize()) {
+        // Vertical liquid glass capsule for brightness / volume with smooth animated fill.
         AnimatedVisibility(
-            visible = hud != null,
-            enter = fadeIn(tween(80)) +
-                scaleIn(initialScale = 0.88f, animationSpec = crispSpring()) +
-                slideInVertically(animationSpec = crispSpring()) { -it / 8 },
-            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.94f, animationSpec = tween(160))
+            visible = visible && levelKind,
+            enter = fadeIn(tween(enterMs, easing = Motion.EnterEase)) +
+                scaleIn(initialScale = 0.86f, animationSpec = if (reduced) tween(0) else Motion.LiquidSpring),
+            exit = fadeOut(tween(exitMs, easing = Motion.ExitEase)) +
+                scaleOut(targetScale = 0.9f, animationSpec = Motion.exitTween(exitMs)),
+            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 22.dp)
+        ) {
+            Box(
+                Modifier
+                    .graphicsLayer {
+                        scaleX = expand
+                        transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    }
+                    .width(42.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .clip(capsuleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.16f),
+                                Color.White.copy(alpha = 0.06f),
+                                accent.primary.copy(alpha = 0.05f)
+                            )
+                        )
+                    )
+                    .border(
+                        1.dp,
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.32f),
+                                Color.White.copy(alpha = 0.08f),
+                                accent.primary.copy(alpha = 0.18f)
+                            )
+                        ),
+                        capsuleShape
+                    )
+                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        if (displayKind == HudKind.BRIGHTNESS) Icons.Rounded.Brightness6 else Icons.Rounded.VolumeUp,
+                        contentDescription = null,
+                        tint = accent.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Box(
+                        Modifier
+                            .width(12.dp)
+                            .height(112.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleY = level
+                                    transformOrigin = TransformOrigin(0.5f, 1f)
+                                }
+                                .clip(CircleShape)
+                                .background(Brush.verticalGradient(listOf(accent.secondary, accent.primary)))
+                        )
+                    }
+                    Text(
+                        "${(ui.hudLevel * 100f).toInt().coerceIn(0, 100)}%",
+                        color = TextPrimary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+
+        // Compact top pill for text and seek readouts.
+        AnimatedVisibility(
+            visible = visible && !levelKind,
+            enter = fadeIn(tween(Motion.duration(100, reduced), easing = Motion.EnterEase)) +
+                scaleIn(initialScale = 0.88f, animationSpec = if (reduced) tween(0) else Motion.LiquidSpring) +
+                slideInVertically(tween(Motion.duration(130, reduced), easing = Motion.EnterEase)) { -it / 8 },
+            exit = fadeOut(tween(exitMs, easing = Motion.ExitEase)) +
+                scaleOut(targetScale = 0.94f, animationSpec = Motion.exitTween(exitMs)),
+            modifier = Modifier.align(Alignment.TopCenter)
         ) {
             // Compact pill that sizes to its content only (wrapContentSize), so it never expands
             // into a full-screen box. Top offset keeps it clear of the title / top controls.
@@ -881,7 +1036,7 @@ private fun GestureHud(ui: PlayerUiState) {
                     .safeTopInset()
                     .padding(top = if (ui.controlsVisible) 60.dp else 14.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite }
-                    .clip(RoundedCornerShape(if (levelKind) 16.dp else 20.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(
                         Brush.verticalGradient(
                             listOf(
@@ -900,7 +1055,7 @@ private fun GestureHud(ui: PlayerUiState) {
                                 accent.primary.copy(alpha = 0.16f)
                             )
                         ),
-                        RoundedCornerShape(if (levelKind) 16.dp else 20.dp)
+                        RoundedCornerShape(20.dp)
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
@@ -917,35 +1072,12 @@ private fun GestureHud(ui: PlayerUiState) {
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Column {
-                        Text(
-                            displayHud.orEmpty(),
-                            color = if (seekKind) accent.primary else TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = if (seekKind) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                        if (levelKind) {
-                            Spacer(Modifier.height(6.dp))
-                            Box(
-                                Modifier
-                                    .width(116.dp)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.16f))
-                            ) {
-                                Box(
-                                    Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            scaleX = level
-                                            transformOrigin = TransformOrigin(0f, 0.5f)
-                                        }
-                                        .clip(CircleShape)
-                                        .background(accent.primary)
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        displayHud.orEmpty(),
+                        color = if (seekKind) accent.primary else TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = if (seekKind) FontWeight.SemiBold else FontWeight.Normal
+                    )
                 }
             }
         }

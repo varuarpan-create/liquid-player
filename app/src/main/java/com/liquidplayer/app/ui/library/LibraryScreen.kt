@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -62,6 +63,7 @@ import com.liquidplayer.app.LiquidApp
 import com.liquidplayer.app.data.LibraryFilter
 import com.liquidplayer.app.data.LayoutMode
 import com.liquidplayer.app.data.PlaybackEntry
+import com.liquidplayer.app.data.PlaybackStore
 import com.liquidplayer.app.data.SortOrder
 import com.liquidplayer.app.data.VideoFolder
 import com.liquidplayer.app.data.VideoItem
@@ -99,6 +101,7 @@ private val FILTER_LABELS = mapOf(
 fun LibraryScreen(
     app: LiquidApp,
     onOpenSettings: () -> Unit,
+    onOpenVault: () -> Unit,
     onOpenFolder: (Long) -> Unit,
     partialAccess: Boolean,
     onFixAccess: () -> Unit
@@ -109,6 +112,11 @@ fun LibraryScreen(
     val error by app.videos.error.collectAsStateWithLifecycle()
     val playback by app.playback.entries.collectAsStateWithLifecycle()
     val settings by app.settings.state.collectAsStateWithLifecycle()
+    val hidden by app.vault.hidden.collectAsStateWithLifecycle()
+    // Hidden-vault videos never appear in the library, its counts or its folders.
+    val shown = remember(videos, hidden) {
+        videos.filter { !hidden.contains(PlaybackStore.canonicalKey(it.uri.toString())) }
+    }
 
     // The home screen always shows the Recent page. There are no tabs and no bottom bar.
     var sortMenu by remember { mutableStateOf(false) }
@@ -116,8 +124,8 @@ fun LibraryScreen(
     var actionTarget by remember { mutableStateOf<VideoItem?>(null) }
     var actionQueue by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
 
-    val filtered = remember(videos, settings.sortOrder, settings.sortAscending, settings.layout) {
-        var list = videos
+    val filtered = remember(shown, settings.sortOrder, settings.sortAscending, settings.layout) {
+        var list = shown
         list = when (settings.sortOrder) {
             SortOrder.DATE_ADDED -> list.sortedBy { it.dateAddedSec }
             SortOrder.NAME -> list.sortedBy { it.title.lowercase() }
@@ -129,17 +137,18 @@ fun LibraryScreen(
         list
     }
 
-    val recentEntries = remember(playback, videos) {
+    // Continue watching: most recent unfinished videos only, each with its progress bar.
+    val recentEntries = remember(playback, shown) {
         playback.values
-            .filter { it.updatedAt > 0 }
+            .filter { it.updatedAt > 0 && !it.completed && it.positionMs > 3000L && it.progress < 1f }
             .sortedByDescending { it.updatedAt }
-            .mapNotNull { e -> videos.firstOrNull { it.uri.toString() == e.uri } }
+            .mapNotNull { e -> shown.firstOrNull { it.uri.toString() == e.uri } }
             .distinctBy { it.id }
-            .take(20)
+            .take(10)
     }
 
-    val folders = remember(videos) {
-        videos.groupBy { it.folderId }.map { (fid, list) ->
+    val folders = remember(shown) {
+        shown.groupBy { it.folderId }.map { (fid, list) ->
             VideoFolder(
                 id = fid,
                 name = list.first().folderName,
@@ -164,7 +173,7 @@ fun LibraryScreen(
                     Text("Video", color = TextPrimary, fontSize = 30.sp, fontWeight = FontWeight.SemiBold)
                     Text(
                         if (error != null) error!!
-                        else "${videos.size} videos  ·  ${formatSize(videos.sumOf { it.sizeBytes })}",
+                        else "${shown.size} videos  ·  ${formatSize(shown.sumOf { it.sizeBytes })}",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -173,6 +182,10 @@ fun LibraryScreen(
                 }
                 GlassIconButton(onClick = { app.videos.refresh() }) {
                     Icon(Icons.Rounded.Refresh, null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                GlassIconButton(onClick = onOpenVault) {
+                    Icon(Icons.Rounded.Lock, "Private folder", tint = TextPrimary, modifier = Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(8.dp))
                 GlassIconButton(onClick = onOpenSettings) {
@@ -312,8 +325,8 @@ fun LibraryScreen(
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                loading && videos.isEmpty() -> SkeletonGrid(settings.gridColumns)
-                videos.isEmpty() && !loading -> EmptyState(
+                loading && shown.isEmpty() -> SkeletonGrid(settings.gridColumns)
+                shown.isEmpty() && !loading -> EmptyState(
                     title = "No videos found",
                     message = "Videos you record, download or copy to this device will appear here automatically."
                 )

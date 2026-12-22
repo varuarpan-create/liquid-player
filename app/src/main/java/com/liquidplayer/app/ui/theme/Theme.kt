@@ -125,7 +125,8 @@ fun LiquidPlayerTheme(
         onSurfaceVariant = TextSecondary,
         outline = GlassStroke
     )
-    CompositionLocalProvider(LocalAccent provides accent) {
+    val reducedMotion = rememberReducedMotion()
+    CompositionLocalProvider(LocalAccent provides accent, LocalReducedMotion provides reducedMotion) {
         MaterialTheme(
             colorScheme = scheme,
             typography = AppTypography,

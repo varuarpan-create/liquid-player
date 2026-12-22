@@ -1,7 +1,13 @@
 package com.liquidplayer.app.ui.player
 
+import android.os.SystemClock
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
@@ -30,11 +37,20 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,9 +59,13 @@ import com.liquidplayer.app.data.formatDuration
 import com.liquidplayer.app.ui.components.ChipLabel
 import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassPill
+import com.liquidplayer.app.ui.components.clickableNoRipple
 import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.LocalReducedMotion
+import com.liquidplayer.app.ui.theme.Motion
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -310,6 +330,89 @@ internal fun TrackRow(track: TrackOption, accentColor: Color, onClick: () -> Uni
             overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+/**
+ * Backdrop dim behind glass panels: fades 0 -> 0.45 in 170 ms on open and back in 140 ms on close.
+ * Tapping the dim closes the panel.
+ */
+@Composable
+internal fun PanelDim(visible: Boolean, onDismiss: () -> Unit) {
+    val reduced = LocalReducedMotion.current
+    val alpha by animateFloatAsState(
+        targetValue = if (visible) 0.45f else 0f,
+        animationSpec = tween(
+            durationMillis = Motion.duration(if (visible) 170 else 140, reduced),
+            easing = if (visible) Motion.EnterEase else Motion.ExitEase
+        ),
+        label = "panelDim"
+    )
+    if (alpha > 0.001f) {
+        val interaction = remember { MutableInteractionSource() }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { this.alpha = alpha }
+                .background(Color.Black)
+                .clickableNoRipple(interaction, onDismiss)
+        )
+    }
+}
+
+/**
+ * Swipe-down to dismiss a glass panel. Dragging follows the finger; on release a fast flick or a
+ * drag past 72 dp closes the panel, otherwise the panel springs back with velocity follow-through.
+ */
+@Composable
+internal fun Modifier.panelSwipeToDismiss(onDismiss: () -> Unit): Modifier {
+    val reduced = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    var dragY by remember { mutableFloatStateOf(0f) }
+    val settle = remember { Animatable(0f) }
+    var settling by remember { mutableStateOf(false) }
+    val displayY = if (settling) settle.value else dragY
+    return this
+        .graphicsLayer { translationY = displayY }
+        .pointerInput(Unit) {
+            val threshold = with(density) { 72.dp.toPx() }
+            var velocity = 0f
+            fun reset() {
+                velocity = 0f
+            }
+            fun springBack() {
+                scope.launch {
+                    settle.snapTo(dragY)
+                    settling = true
+                    dragY = 0f
+                    if (reduced) settle.snapTo(0f) else settle.animateTo(0f, Motion.LiquidSpring)
+                    settling = false
+                }
+            }
+            detectVerticalDragGestures(
+                onDragStart = { reset() },
+                onVerticalDrag = { change, dragAmount ->
+                    change.consume()
+                    // Rough velocity estimate: px/s, smoothed.
+                    velocity = velocity * 0.6f + dragAmount * 60f * 0.4f
+                    dragY = (dragY + dragAmount).coerceAtLeast(0f)
+                },
+                onDragEnd = {
+                    if (dragY > threshold || velocity > 700f) {
+                        dragY = 0f
+                        currentOnDismiss()
+                    } else {
+                        springBack()
+                    }
+                    reset()
+                },
+                onDragCancel = {
+                    springBack()
+                    reset()
+                }
+            )
+        }
 }
 
 /**

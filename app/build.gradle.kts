@@ -22,6 +22,10 @@ val releaseKeyAlias = signingValue("lp.key.alias", "LP_KEY_ALIAS") ?: "liquidpla
 val releaseKeyPassword = signingValue("lp.key.password", "LP_KEY_PASSWORD") ?: releaseStorePassword
 val hasReleaseSigning = releaseStorePassword != null &&
     rootProject.file(releaseStoreFile).exists()
+// Optional CI guard: fail assembleRelease when the release key is missing instead of quietly
+// producing a debug-signed release APK (that APK cannot update-install over a real release).
+val requireReleaseSigning = (signingValue("lp.require.release.signing", "LP_REQUIRE_RELEASE_SIGNING") ?: "false")
+    .equals("true", ignoreCase = true)
 
 android {
     namespace = "com.liquidplayer.app"
@@ -31,8 +35,8 @@ android {
         applicationId = "com.liquidplayer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.1"
+        versionCode = 20
+        versionName = "2.2"
         vectorDrawables { useSupportLibrary = true }
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -91,6 +95,27 @@ android {
     }
 }
 
+// Release signing safety: warn loudly, and (with lp.require.release.signing=true) fail the
+// release build when no release key/password was supplied.
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+    doFirst {
+        if (!hasReleaseSigning) {
+            val message = "WARNING: hasReleaseSigning == false. This release build will be " +
+                "signed with the DEBUG key, so it cannot update over a properly signed release " +
+                "APK (INSTALL_FAILED_UPDATE_INCOMPATIBLE). Set lp.store.password / lp.key.password " +
+                "in local.properties or LP_STORE_PASSWORD / LP_KEY_PASSWORD, or put the release " +
+                "keystore at $releaseStoreFile."
+            logger.warn(message)
+            if (requireReleaseSigning) {
+                throw GradleException(
+                    "Release signing is required (lp.require.release.signing=true) but no release " +
+                        "keystore/password was found. Refusing to build an unsigned/debug-signed release."
+                )
+            }
+        }
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
@@ -100,6 +125,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.navigation:navigation-compose:2.8.4")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+    implementation("androidx.biometric:biometric:1.1.0")
 
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")

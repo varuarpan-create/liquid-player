@@ -3,7 +3,7 @@
 A premium AMOLED "liquid glass" video player for Android. Kotlin, Jetpack Compose, Media3
 (ExoPlayer) with an embedded LibVLC engine. Video only: no music features and no playlist tab.
 
-Version 2.1, versionCode 19. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
+Version 2.2, versionCode 20. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
 `targetSdk 35`.
 
 ## Build
@@ -42,7 +42,10 @@ lp.key.password=<key password>
 
 or through environment variables: `LP_KEYSTORE_FILE`, `LP_KEY_ALIAS`, `LP_STORE_PASSWORD`,
 `LP_KEY_PASSWORD`. When no credentials are found, a local release build falls back to debug
-signing (never use that for publishing).
+signing (never use that for publishing) and `assembleRelease` prints a clear warning that the
+APK is debug-signed. For CI, set `lp.require.release.signing=true` in `local.properties` or
+`LP_REQUIRE_RELEASE_SIGNING=true` in the environment: `assembleRelease` then fails when the
+release key or password is missing instead of producing a debug-signed release APK.
 
 ## Install
 
@@ -60,16 +63,28 @@ app/src/main/java/com/liquidplayer/app/
   data/Models.kt            VideoItem, VideoFolder, enums (sort, filter, layout, resume)
   data/VideoRepository.kt   MediaStore scan (API 29-safe projection), 400 ms debounced observer
   data/ThumbnailLoader.kt   memory LruCache + 50 MB disk cache (cacheDir/thumbs)
-  data/PlaybackStore.kt     per-uri position/speed/aspect/brightness, async DataStore writes, 300-entry cap
+  data/PlaybackStore.kt     per-uri position/speed/aspect/brightness/subDelay/boost, async DataStore writes, 300-entry cap
   data/SettingsStore.kt     all settings, DataStore
+  data/VaultStore.kt        private folder hidden-uri list + PIN hash (DataStore)
   data/MediaActions.kt      rename, delete (consent flow), share, open with, details
   ui/AppRoot.kt             nav host, permission gate
   ui/components/Glass.kt    glass card, pill, floating button, thumbnail
   ui/library/*              video library, folders, search, sort, filter, grid/list
-  ui/settings/*             settings
-  ui/player/PlayerActivity.kt          activity lifecycle, window, PiP, Compose host
+  ui/settings/*             settings (POST_NOTIFICATIONS is requested here on Android 13+)
+  ui/vault/PrivateFolderScreen.kt  private folder: BiometricPrompt + PIN fallback
+  ui/player/PlayerActivity.kt          playback wiring and lifecycle (under 1,200 lines)
   ui/player/PlaybackEngineCoordinator.kt  engine routing, watchdogs, stall/first-frame guards
   ui/player/ResumeController.kt           resume target gating and backwards-save guard
+  ui/player/FrameCapture.kt               PixelCopy screenshot capture (API 24-35)
+  ui/player/SleepAndLoopController.kt     sleep timer countdown + A-B repeat
+  ui/player/SubtitleManager.kt            embedded tracks, external subtitles, async delay shift
+  ui/player/PlayerWindowController.kt     immersive mode, brightness, volume, aspect, PiP
+  ui/player/PlayerActionsFactory.kt       PlayerActions wiring for the activity
+  ui/player/PlayerListener.kt             ExoPlayer listener callbacks
+  ui/player/PlayerDiagnostics.kt          decode error text and automatic repair
+  ui/player/PlayerErrorActions.kt         error-card actions and read checks
+  ui/player/PlayerLauncher.kt             PlayerActivity intent builders
+  ui/player/PlayerScreen.kt               Compose player surface host + resume dialog
   ui/player/VlcEngine.kt                  LibVLC engine (hardware first, one software fallback)
   ui/player/AudioEffects.kt               LoudnessEnhancer boost + 5-band Equalizer
   ui/player/ExternalSubtitles.kt          subtitle mime detection and delay-shifted copies
@@ -81,7 +96,8 @@ app/src/main/java/com/liquidplayer/app/
 ## Player gestures
 
 - single tap: show / hide controls
-- double tap left / right / middle: seek back / forward / play-pause
+- double tap left / right / middle: seek back / forward / play-pause; repeated taps in the
+  same direction accumulate and show a live `+10s / +20s / +30s` indicator
 - long press: temporary boost to the configured long-press speed (default 2x)
 - horizontal drag: scrub with a preview HUD, drag release seeks
 - vertical drag: default left half = media volume, right half = screen brightness.
@@ -103,7 +119,63 @@ app/src/main/java/com/liquidplayer/app/
   permission once and saves to the same folder.
 - Settings > Playback in background: "Audio-only background play" starts a Media3
   `MediaSessionService` with a playback notification when the player leaves the foreground,
-  so audio continues with the screen off or in another app.
+  so audio continues with the screen off or in another app. On Android 13+ turning it on asks
+  for `POST_NOTIFICATIONS`; if denied the setting still works and audio plays without the
+  notification card. The service persists position + uri into `PlaybackStore` every 5 seconds
+  and in `onDestroy()`, handles `ACTION_STOP`, and closes cleanly from Recents when not playing.
+- Private folder: long-press a video > "Hide in private folder". Open it from the lock button
+  in the library header. Access is protected by `BiometricPrompt` when available, with a
+  4-digit PIN (set on first use) as fallback. Hidden videos never appear in the library,
+  counts, folders or Continue Watching. Long-press inside the private folder to unhide.
+- Per-video subtitle delay and volume boost are saved in `PlaybackEntry` and restored when
+  the file resumes.
+- Continue Watching row at the top of the library shows the most recent unfinished videos with
+  their progress bars, plus a Folders jump button and a draggable fast-scroll rail.
+
+## v2.2 changelog
+
+- `PlaybackService`: starts with `ContextCompat.startForegroundService`, handles `ACTION_STOP`
+  (stops playback and removes the foreground notification), pauses/stops in `onTaskRemoved`
+  when not playing, and persists position + uri to `PlaybackStore` periodically and in
+  `onDestroy()` so progress survives OS process death.
+- Android 13+: "Audio-only background play" requests `POST_NOTIFICATIONS` at runtime only when
+  the toggle is switched on and only when permission is not yet granted; denial is handled
+  without crashing.
+- `ExternalSubtitles`: one deterministic shifted file per source subtitle
+  (`<hash>.shifted.<ext>`) overwritten on each delay change; shifted copies are capped at
+  10 files / 5 MB in `cacheDir/subs`. Delay shifting runs on `Dispatchers.IO` and the player
+  item is rebound on the main thread when the file is ready, so dragging delay never stalls
+  frames.
+- Release signing safety: `assembleRelease` logs a clear warning when `hasReleaseSigning` is
+  false; `lp.require.release.signing=true` / `LP_REQUIRE_RELEASE_SIGNING=true` makes the
+  release build fail when signing secrets are missing.
+- `PlayerActivity.kt` slimmed from 2,369 to under 1,200 lines by extracting `FrameCapture`,
+  `SleepAndLoopController`, `SubtitleManager`, `PlayerWindowController`, `PlayerActionsFactory`,
+  `PlayerListener`, `PlayerDiagnostics`, `PlayerErrorActions`, `PlayerLauncher` and
+  `PlayerScreen`. Behavior is unchanged.
+- New: Private folder (hidden vault) with `androidx.biometric:biometric` BiometricPrompt and
+  PIN fallback.
+- New: cumulative double-tap seek indicator (`+10s`, `+20s`, `+30s`).
+- New: persistent per-video `subDelaySec` and `volumeBoostPct` in `PlaybackEntry`.
+- New: Continue Watching row for unfinished videos with progress bars, folder jump button and
+  fast-scroll rail in the library.
+- `MainActivity` now extends `FragmentActivity` (needed by BiometricPrompt); ProGuard keeps
+  BiometricPrompt and the new helper classes.
+- Dependencies: added `androidx.biometric:biometric:1.1.0`. Media3 stays at 1.5.1, LibVLC 3.6.5.
+
+### Needs verification on a real device
+
+These items could not be checked on a device or emulator in the build environment:
+
+- Android 13+ POST_NOTIFICATIONS prompt when enabling background audio (grant and deny paths).
+- Background playback notification, `ACTION_STOP`, Recents swipe behavior and progress restore
+  after the OS kills the process.
+- BiometricPrompt unlock and PIN setup/unlock on a device with and without enrolled biometrics.
+- Subtitle delay shifting on large `.srt`/`.ass` files while dragging delay (check for frame
+  drops and that only one shifted copy per subtitle remains in `cacheDir/subs`).
+- Cumulative double-tap seek indicator, private folder hide/unhide, Continue Watching row,
+  fast-scroll rail and folder jump on different screen sizes.
+- Restoring per-video subtitle delay and volume boost after closing and reopening a video.
 
 ## Notes and limits
 
@@ -121,7 +193,7 @@ app/src/main/java/com/liquidplayer/app/
 - Rename and delete use MediaStore, which asks for user consent on Android 11+.
 - PiP needs Android 8+.
 
-## v2.1 changelog
+## v2.1 changelog (previous)
 
 - Fixed crash on Android 7-9: `RELATIVE_PATH` is only queried on Android 10+ and read safely.
 - Settings library count is now reactive and updates right after a rescan.

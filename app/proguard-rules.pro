@@ -29,6 +29,16 @@
 -keep class com.liquidplayer.app.ui.player.PlaybackService { *; }
 -keep class com.liquidplayer.app.ui.player.PlaybackEngineCoordinator { *; }
 -keep class com.liquidplayer.app.ui.player.ResumeController { *; }
+-keep class com.liquidplayer.app.ui.player.FrameCapture { *; }
+-keep class com.liquidplayer.app.ui.player.SleepAndLoopController { *; }
+-keep class com.liquidplayer.app.ui.player.SubtitleManager { *; }
+-keep class com.liquidplayer.app.ui.player.PlayerWindowController { *; }
+-keep class com.liquidplayer.app.data.PlaybackEntry { *; }
+-keep class com.liquidplayer.app.data.VaultStore { *; }
+# BiometricPrompt callbacks are invoked through reflection/binder from the library.
+-keep class androidx.biometric.** { *; }
+-dontwarn androidx.biometric.**
+-keep class androidx.fragment.app.FragmentActivity { *; }
 
 # ---- AndroidX DataStore / Lifecycle ----
 -dontwarn androidx.datastore.**

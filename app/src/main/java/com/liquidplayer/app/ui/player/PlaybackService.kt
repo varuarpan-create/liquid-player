@@ -3,7 +3,11 @@ package com.liquidplayer.app.ui.player
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -13,6 +17,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.liquidplayer.app.LiquidApp
 
 /**
  * Lightweight audio-only background playback.
@@ -20,15 +25,20 @@ import androidx.media3.session.MediaSessionService
  * Started only when the "Audio-only background play" setting is on and the player leaves the
  * foreground. The service owns its own ExoPlayer (video track disabled) and exposes it through
  * a Media3 MediaSession, which gives the system notification with play/pause, seek and close.
+ *
+ * Progress is persisted into PlaybackStore every few seconds while the service runs and again
+ * in onDestroy(), so the resume point survives the OS killing the app process in the background.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     companion object {
+        private const val TAG = "PlaybackService"
         private const val EXTRA_URI = "lp_uri"
         private const val EXTRA_TITLE = "lp_title"
         private const val EXTRA_POS = "lp_pos"
         private const val ACTION_STOP = "com.liquidplayer.app.action.STOP_BG"
+        private const val SAVE_INTERVAL_MS = 5000L
 
         @Volatile var isRunning: Boolean = false
         @Volatile var lastPositionMs: Long = 0L
@@ -44,8 +54,8 @@ class PlaybackService : MediaSessionService() {
                 .putExtra(EXTRA_URI, uri)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_POS, positionMs)
-            runCatching { context.startService(intent) }
-                .onFailure { runCatching { context.startForegroundService(intent) } }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { Log.w(TAG, "startForegroundService failed", it) }
         }
 
         fun stop(context: Context) {
@@ -55,6 +65,14 @@ class PlaybackService : MediaSessionService() {
 
     private var player: ExoPlayer? = null
     private var session: MediaSession? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val persistTicker = object : Runnable {
+        override fun run() {
+            persistProgress()
+            mainHandler.postDelayed(this, SAVE_INTERVAL_MS)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -85,6 +103,12 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            runCatching { player?.pause() }
+            persistProgress()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val p = player
         val uri = intent?.getStringExtra(EXTRA_URI)
         if (p != null && !uri.isNullOrBlank()) {
@@ -104,12 +128,54 @@ class PlaybackService : MediaSessionService() {
             p.prepare()
             if (pos > 0L) p.seekTo(pos)
             p.playWhenReady = true
+            mainHandler.removeCallbacks(persistTicker)
+            mainHandler.postDelayed(persistTicker, SAVE_INTERVAL_MS)
         }
         return super.onStartCommand(intent, flags, startId)
     }
 
+    /**
+     * The app was swiped away from Recents. If nothing is playing, close the service cleanly.
+     * If audio is still playing, let it continue (that is the point of background play).
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val p = player
+        persistProgress()
+        if (p == null || !p.playWhenReady || p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+            runCatching { p?.pause() }
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /** Writes uri + position into PlaybackStore so progress survives process death. */
+    private fun persistProgress() {
+        val p = player ?: return
+        val uri = lastUri ?: return
+        val pos = runCatching { p.currentPosition }.getOrDefault(lastPositionMs).coerceAtLeast(0L)
+        lastPositionMs = pos
+        val dur = runCatching { p.duration }.getOrDefault(0L).takeIf { it > 0L } ?: 0L
+        if (pos <= 0L && dur <= 0L) return
+        val app = application as? LiquidApp ?: return
+        val prev = app.playback.entryFor(uri)
+        runCatching {
+            app.playback.save(
+                uri = uri,
+                positionMs = pos,
+                durationMs = dur,
+                speed = prev?.speed ?: 1f,
+                aspect = prev?.aspect ?: "Fit",
+                brightness = prev?.brightness ?: -1f,
+                subDelaySec = prev?.subDelaySec ?: 0f,
+                volumeBoostPct = prev?.volumeBoostPct ?: 100
+            )
+        }.onFailure { Log.w(TAG, "persistProgress failed", it) }
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(persistTicker)
         lastPositionMs = runCatching { player?.currentPosition ?: lastPositionMs }.getOrDefault(lastPositionMs)
+        persistProgress()
         runCatching { session?.release() }
         session = null
         runCatching { player?.release() }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
@@ -198,6 +199,11 @@ fun VideoActionsHost(
                     SheetRow(Icons.Rounded.Share, "Share") {
                         MediaActions.share(context, target)
                         onDismiss()
+                    }
+                    SheetRow(Icons.Rounded.Lock, "Hide in private folder") {
+                        app.vault.hide(target.uri.toString())
+                        onDismiss()
+                        onToast("Hidden in private folder")
                     }
                     SheetRow(Icons.Rounded.Info, "Details") {
                         onDismiss()

@@ -1,6 +1,13 @@
 package com.liquidplayer.app.ui.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +27,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material3.Icon
@@ -27,12 +36,17 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,12 +60,20 @@ import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.components.ChipLabel
 import com.liquidplayer.app.ui.theme.Accents
 import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.LocalReducedMotion
+import com.liquidplayer.app.ui.theme.Motion
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
 
 @Composable
 fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
     val settings by app.settings.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    // Android 13+ needs POST_NOTIFICATIONS for the background playback notification. The setting
+    // is enabled either way: if the user denies, background audio still runs without a shade card.
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> app.settings.setAudioOnlyBackground(true) }
     // Reactive count: updates the moment a rescan finishes.
     val videos by app.videos.videos.collectAsStateWithLifecycle()
     BackHandler { onBack() }
@@ -232,7 +254,17 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                         title = "Audio-only background play",
                         subtitle = "Keep audio playing with a notification when you leave the app or turn the screen off",
                         checked = settings.audioOnlyBackground,
-                        onChange = { app.settings.setAudioOnlyBackground(it) }
+                        onChange = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= 33 &&
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                    .onFailure { app.settings.setAudioOnlyBackground(true) }
+                            } else {
+                                app.settings.setAudioOnlyBackground(enabled)
+                            }
+                        }
                     )
                 }
             }
@@ -243,18 +275,22 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                     Column(Modifier.fillMaxWidth()) {
                         Text("Accent color", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(10.dp))
+                        val reduced = LocalReducedMotion.current
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Accents.forEachIndexed { index, accent ->
+                                val selected = settings.accentIndex == index
+                                val pop = rememberTogglePop(selected, reduced)
                                 Box(
                                     Modifier
+                                        .graphicsLayer { scaleX = pop; scaleY = pop }
                                         .size(34.dp)
                                         .clip(CircleShape)
                                         .background(
                                             Brush.linearGradient(listOf(accent.primary, accent.secondary))
                                         )
                                         .border(
-                                            width = if (settings.accentIndex == index) 2.dp else 1.dp,
-                                            color = if (settings.accentIndex == index) Color.White else Color.White.copy(alpha = 0.18f),
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) Color.White else Color.White.copy(alpha = 0.18f),
                                             shape = CircleShape
                                         )
                                         .clickable { app.settings.setAccent(index) }
@@ -375,19 +411,40 @@ private fun SwitchRow(
             }
         }
         Spacer(Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            enabled = enabled,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = LocalAccent.current.primary,
-                uncheckedThumbColor = Color(0xFF8A8A96),
-                uncheckedTrackColor = Color.White.copy(alpha = 0.12f),
-                uncheckedBorderColor = Color.White.copy(alpha = 0.16f)
+        val pop = rememberTogglePop(checked, LocalReducedMotion.current)
+        Box(Modifier.graphicsLayer { scaleX = pop; scaleY = pop }) {
+            Switch(
+                checked = checked,
+                onCheckedChange = onChange,
+                enabled = enabled,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = LocalAccent.current.primary,
+                    uncheckedThumbColor = Color(0xFF8A8A96),
+                    uncheckedTrackColor = Color.White.copy(alpha = 0.12f),
+                    uncheckedBorderColor = Color.White.copy(alpha = 0.16f)
+                )
             )
-        )
+        }
     }
+}
+
+/** Crisp pop (0.82 -> 1.10 -> 1) whenever [key] changes; first composition stays still. */
+@Composable
+private fun rememberTogglePop(key: Any?, reduced: Boolean): Float {
+    val pop = remember { Animatable(1f) }
+    var first by remember { mutableStateOf(true) }
+    LaunchedEffect(key) {
+        if (first) {
+            first = false
+            return@LaunchedEffect
+        }
+        if (reduced) return@LaunchedEffect
+        pop.snapTo(0.82f)
+        pop.animateTo(1.10f, tween(Motion.Instant, easing = Motion.EnterEase))
+        pop.animateTo(1f, Motion.LiquidSpring)
+    }
+    return pop.value
 }
 
 @Composable

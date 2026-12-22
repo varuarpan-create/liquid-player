@@ -29,7 +29,11 @@ data class PlaybackEntry(
     val aspect: String = "Fit",
     val brightness: Float = -1f,
     val updatedAt: Long = 0L,
-    val completed: Boolean = false
+    val completed: Boolean = false,
+    /** Per-video external subtitle delay in seconds (-5..+5). */
+    val subDelaySec: Float = 0f,
+    /** Per-video loudness boost percent (100..200). */
+    val volumeBoostPct: Int = 100
 ) {
     val progress: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
@@ -101,7 +105,9 @@ class PlaybackStore(private val context: Context) {
                         aspect = o.optString("aspect", "Fit"),
                         brightness = o.optDouble("bright", -1.0).toFloat(),
                         updatedAt = o.optLong("at"),
-                        completed = o.optBoolean("done", false)
+                        completed = o.optBoolean("done", false),
+                        subDelaySec = o.optDouble("subDelay", 0.0).toFloat().coerceIn(-5f, 5f),
+                        volumeBoostPct = o.optInt("boost", 100).coerceIn(100, 200)
                     )
                     val key = canonicalKey(e.uri)
                     val old = map[key]
@@ -159,7 +165,9 @@ class PlaybackStore(private val context: Context) {
         aspect: String,
         brightness: Float,
         finished: Boolean = false,
-        sync: Boolean = false
+        sync: Boolean = false,
+        subDelaySec: Float = 0f,
+        volumeBoostPct: Int = 100
     ) {
         val key = canonicalKey(uri)
         val prev = _entries.value[key] ?: _entries.value[uri]
@@ -201,7 +209,9 @@ class PlaybackStore(private val context: Context) {
             aspect = aspect,
             brightness = brightness,
             updatedAt = System.currentTimeMillis(),
-            completed = completed
+            completed = completed,
+            subDelaySec = subDelaySec.coerceIn(-5f, 5f),
+            volumeBoostPct = volumeBoostPct.coerceIn(100, 200)
         )
         _entries.value = trim(_entries.value.toMutableMap().apply { put(key, entry) })
         // Never block the caller (pause / stop / destroy used to runBlocking here and ANR on
@@ -255,6 +265,8 @@ class PlaybackStore(private val context: Context) {
                     put("bright", e.brightness.toDouble())
                     put("at", e.updatedAt)
                     put("done", e.completed)
+                    put("subDelay", e.subDelaySec.toDouble())
+                    put("boost", e.volumeBoostPct)
                 }
             )
         }

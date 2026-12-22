@@ -3,8 +3,8 @@ package com.liquidplayer.app
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
@@ -14,7 +14,7 @@ import com.liquidplayer.app.ui.AppRoot
 import com.liquidplayer.app.ui.theme.Accents
 import com.liquidplayer.app.ui.theme.LiquidPlayerTheme
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

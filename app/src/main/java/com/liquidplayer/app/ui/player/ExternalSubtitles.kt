@@ -3,16 +3,24 @@ package com.liquidplayer.app.ui.player
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * External subtitle helper: detects the subtitle mime type and, when a sync offset is set,
  * creates a shifted copy in cacheDir as SRT/VTT so ExoPlayer plays the same cue timing that
  * LibVLC gets through its own :sub-delay option.
+ *
+ * Cache hygiene: there is exactly one shifted file per source subtitle (a deterministic name,
+ * overwritten on every delay change), and the shifted files in cacheDir/subs are capped to
+ * [MAX_FILES] files and [MAX_BYTES] total. Old copies are pruned on every write.
  */
 object ExternalSubtitles {
 
     private const val CACHE_DIR = "subs"
+    private const val MAX_FILES = 10
+    private const val MAX_BYTES = 5L * 1024L * 1024L
 
     fun displayName(context: Context, uri: Uri): String {
         val queried = runCatching {
@@ -39,13 +47,18 @@ object ExternalSubtitles {
     /**
      * Returns a uri ExoPlayer can read with the requested delay already baked in.
      * delaySec > 0 shows subtitles later, delaySec < 0 shows them earlier.
+     * Runs on Dispatchers.IO: callers never read or rewrite subtitle files on the main thread.
      */
-    fun shiftedUri(context: Context, uri: Uri, delaySec: Float, name: String): Uri {
+    suspend fun shiftedUri(context: Context, uri: Uri, delaySec: Float, name: String): Uri =
+        withContext(Dispatchers.IO) { shiftedUriBlocking(context, uri, delaySec, name) }
+
+    private fun shiftedUriBlocking(context: Context, uri: Uri, delaySec: Float, name: String): Uri {
         if (delaySec == 0f) return uri
         return runCatching {
             val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)
                 ?.use { it.readText() } ?: return uri
             val ext = name.substringAfterLast('.', "srt").lowercase()
+                .let { if (it == "vtt" || it == "ass" || it == "ssa") it else "srt" }
             val shifted = when (ext) {
                 "vtt" -> shiftClockTimes(text, delaySec, srtComma = false, ass = false)
                 "ass", "ssa" -> shiftAssTimes(text, delaySec)
@@ -53,10 +66,26 @@ object ExternalSubtitles {
             }
             val dir = File(context.applicationContext.cacheDir, CACHE_DIR).apply { mkdirs() }
             val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "subtitle.srt" }
-            val out = File(dir, "${safeName.hashCode()}_${delaySec}_${safeName}")
+            // Deterministic name per source subtitle: every delay change overwrites this one file.
+            val out = File(dir, "${safeName.hashCode()}.shifted.$ext")
             out.writeText(shifted, Charsets.UTF_8)
+            pruneShifted(dir, keep = out)
             Uri.fromFile(out)
         }.getOrDefault(uri)
+    }
+
+    /** Keeps at most [MAX_FILES] shifted copies and [MAX_BYTES] bytes; never deletes [keep]. */
+    private fun pruneShifted(dir: File, keep: File) {
+        val files = dir.listFiles()?.filter { it.name.contains(".shifted.") && it.absolutePath != keep.absolutePath }
+            ?.sortedBy { it.lastModified() }?.toMutableList() ?: return
+        var count = files.size + 1
+        var total = keep.length() + files.sumOf { it.length() }
+        while ((count > MAX_FILES || total > MAX_BYTES) && files.isNotEmpty()) {
+            val victim = files.removeAt(0)
+            total -= victim.length()
+            count--
+            runCatching { victim.delete() }
+        }
     }
 
     private fun shiftClockTimes(text: String, delaySec: Float, srtComma: Boolean, ass: Boolean): String {

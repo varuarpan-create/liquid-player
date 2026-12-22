@@ -3,6 +3,9 @@ package com.liquidplayer.app.ui.components
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -10,6 +13,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
@@ -63,9 +73,10 @@ import com.liquidplayer.app.ui.theme.GlowPrimaryAlpha
 import com.liquidplayer.app.ui.theme.GlowRadiusFraction
 import com.liquidplayer.app.ui.theme.GlowSecondaryAlpha
 import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.LocalReducedMotion
+import com.liquidplayer.app.ui.theme.Motion
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
-import com.liquidplayer.app.ui.theme.crispSpring
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -86,18 +97,37 @@ fun LiquidBackground(
     content: @Composable BoxScope.() -> Unit
 ) {
     val accent = LocalAccent.current
+    val reduced = LocalReducedMotion.current
+    // One shared 900 ms shimmer clock for every skeleton on screen. Draw modifiers read the
+    // State inside the draw phase, so only pixels redraw: no per-frame recomposition.
+    val shimmer: State<Float>? = if (reduced) remember { null } else {
+        val t = rememberInfiniteTransition(label = "shimmer")
+        t.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "shimmerX"
+        )
+    }
+    CompositionLocalProvider(LocalShimmerProgress provides shimmer) {
     Box(modifier.fillMaxSize().background(Color.Black)) {
         if (glow) {
-            val transition = rememberInfiniteTransition(label = "bg")
-            val shift by transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(19000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "shift"
-            )
+            val shift = if (reduced) 0.35f else {
+                val transition = rememberInfiniteTransition(label = "bg")
+                val animatedShift by transition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(19000, easing = LinearEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "shift"
+                )
+                animatedShift
+            }
             Box(
                 Modifier
                     .fillMaxSize()
@@ -150,6 +180,62 @@ fun LiquidBackground(
         }
         content()
     }
+    }
+}
+
+/** Shared shimmer clock provided by [LiquidBackground]; read inside draw lambdas only. */
+val LocalShimmerProgress = staticCompositionLocalOf<State<Float>?> { null }
+
+/**
+ * Magnetic press + specular sheen shared by glass surfaces. The press shrinks to [pressedScale]
+ * in 80 ms, release bounces back with [Motion.LiquidSpring], and a diagonal light sweep runs
+ * across the top glass edge while the finger is down.
+ */
+@Composable
+private fun rememberPressMotion(
+    interaction: MutableInteractionSource,
+    reduced: Boolean,
+    pressedScale: Float
+): Pair<Float, Float> {
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = when {
+            reduced -> tween(0)
+            pressed -> tween(80, easing = Motion.ExitEase)
+            else -> Motion.LiquidSpring
+        },
+        label = "pressScale"
+    )
+    val sheen = remember { Animatable(0f) }
+    LaunchedEffect(pressed) {
+        if (pressed && !reduced) {
+            sheen.snapTo(0f)
+            sheen.animateTo(1f, tween(420, easing = LinearEasing))
+        } else {
+            sheen.animateTo(0f, tween(if (reduced) 0 else Motion.Instant, easing = Motion.ExitEase))
+        }
+    }
+    return scale to sheen.value
+}
+
+/** Diagonal specular band across the top edge of a glass surface. Draw-phase only. */
+private fun DrawScope.drawSpecularSheen(progress: Float) {
+    if (progress <= 0f || progress >= 1f) return
+    val band = size.width * 0.5f
+    val x = -band + (size.width + band * 2f) * progress
+    drawRect(
+        brush = Brush.linearGradient(
+            colors = listOf(
+                Color.Transparent,
+                Color.White.copy(alpha = 0.18f),
+                Color.Transparent
+            ),
+            start = Offset(x, 0f),
+            end = Offset(x + band, size.height * 0.42f)
+        ),
+        size = Size(size.width, size.height * 0.42f)
+    )
 }
 
 /** Frosted glass card: translucent gradient fill + lit top edge + soft shadow. */
@@ -159,12 +245,19 @@ fun GlassCard(
     shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(24.dp),
     tint: Color = Color.White,
     contentPadding: Dp = 16.dp,
+    interactionSource: MutableInteractionSource? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val accent = LocalAccent.current
+    val reduced = LocalReducedMotion.current
+    val press = if (interactionSource != null) rememberPressMotion(interactionSource, reduced, 0.95f) else null
+    val scale = press?.first ?: 1f
+    val sheen = press?.second ?: 0f
     Box(
         modifier
             .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
                 shadowElevation = 0f
                 clip = false
             }
@@ -190,6 +283,9 @@ fun GlassCard(
                 shape = shape
             )
     ) {
+        if (interactionSource != null) {
+            Box(Modifier.matchParentSize().drawBehind { drawSpecularSheen(sheen) })
+        }
         Box(Modifier.wrapContentSize().padding(contentPadding), content = content)
     }
 }
@@ -203,40 +299,79 @@ fun GlassPill(
     content: @Composable () -> Unit
 ) {
     val accent = LocalAccent.current
+    val reduced = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.95f else 1f,
-        animationSpec = crispSpring(),
-        label = "pillScale"
-    )
+    val (scale, sheen) = rememberPressMotion(interaction, reduced, 0.95f)
     val shape = CircleShape
-    Box(
-        modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .clip(shape)
-            .background(
-                if (selected) {
-                    Brush.horizontalGradient(
-                        listOf(accent.primary.copy(alpha = 0.85f), accent.secondary.copy(alpha = 0.65f))
-                    )
-                } else {
-                    Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.04f))
-                    )
-                }
+    val selectedAnim by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = Motion.enterTween(Motion.duration(Motion.Fast, reduced)),
+        label = "pillSelected"
+    )
+    val fillStart by animateColorAsState(
+        targetValue = if (selected) accent.primary.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
+        animationSpec = tween(Motion.duration(Motion.Fast, reduced), easing = Motion.EnterEase),
+        label = "pillFillStart"
+    )
+    val fillEnd by animateColorAsState(
+        targetValue = if (selected) accent.secondary.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.04f),
+        animationSpec = tween(Motion.duration(Motion.Fast, reduced), easing = Motion.EnterEase),
+        label = "pillFillEnd"
+    )
+    val rimColor by animateColorAsState(
+        targetValue = if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.13f),
+        animationSpec = tween(Motion.duration(Motion.Fast, reduced)),
+        label = "pillRim"
+    )
+    // Soft breathing accent rim while the pill is active.
+    val glow = if (selected && !reduced) {
+        val transition = rememberInfiniteTransition(label = "pillGlow")
+        val g by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pillGlowA"
+        )
+        g
+    } else if (selected) 0.8f else 0f
+
+    Box(modifier.graphicsLayer { scaleX = scale; scaleY = scale }) {
+        if (selectedAnim > 0f) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .drawBehind {
+                        val inflate = 2.5.dp.toPx() * (0.55f + 0.45f * selectedAnim)
+                        drawRoundRect(
+                            color = accent.glow.copy(alpha = 0.22f * glow * selectedAnim),
+                            topLeft = Offset(-inflate, -inflate),
+                            size = Size(size.width + inflate * 2f, size.height + inflate * 2f),
+                            cornerRadius = CornerRadius(size.height / 2f + inflate)
+                        )
+                    }
             )
-            .border(
-                1.dp,
-                if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.13f),
-                shape
-            )
-            .then(
-                if (onClick != null) Modifier.clickableNoRipple(interaction, onClick) else Modifier
-            )
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) { content() }
+        }
+        Box(
+            Modifier
+                .animateContentSize(
+                    animationSpec = if (reduced) tween(0) else Motion.snapSpring()
+                )
+                .clip(shape)
+                .background(Brush.horizontalGradient(listOf(fillStart, fillEnd)))
+                .border(1.dp, rimColor, shape)
+                .then(
+                    if (onClick != null) Modifier.clickableNoRipple(interaction, onClick) else Modifier
+                )
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(Modifier.matchParentSize().drawBehind { drawSpecularSheen(sheen) })
+            content()
+        }
+    }
 }
 
 @Composable
@@ -258,13 +393,9 @@ fun GlassIconButton(
     size: Dp = 42.dp,
     content: @Composable () -> Unit
 ) {
+    val reduced = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.88f else 1f,
-        animationSpec = crispSpring(),
-        label = "iconScale"
-    )
+    val (scale, sheen) = rememberPressMotion(interaction, reduced, 0.88f)
     Box(
         modifier
             .size(size)
@@ -278,7 +409,10 @@ fun GlassIconButton(
             .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
             .clickableNoRipple(interaction, onClick),
         contentAlignment = Alignment.Center
-    ) { content() }
+    ) {
+        Box(Modifier.matchParentSize().drawBehind { drawSpecularSheen(sheen) })
+        content()
+    }
 }
 
 /**
@@ -388,42 +522,50 @@ fun VideoThumb(
 }
 
 /**
- * Static stand-in for a thumbnail that is still decoding. Deliberately not animated: a grid can show
- * a dozen of these at once and one infinite transition per card is what made scrolling stutter.
+ * Lightweight diagonal specular sweep. Reads the shared shimmer State in the draw phase only, so
+ * a dozen placeholders cause one draw pass each frame and zero recompositions.
  */
+private fun Modifier.specularSweep(xState: State<Float>?, alpha: Float): Modifier = drawWithContent {
+    drawContent()
+    val x = xState?.value ?: return@drawWithContent
+    val band = size.width * 0.55f
+    val startX = -band + (size.width + band * 2f) * x
+    drawRect(
+        brush = Brush.linearGradient(
+            colors = listOf(
+                Color.Transparent,
+                Color.White.copy(alpha = alpha),
+                Color.Transparent
+            ),
+            start = Offset(startX, 0f),
+            end = Offset(startX + band, size.height)
+        )
+    )
+}
+
+/** Thumbnail stand-in that shares the app-wide 900 ms shimmer clock (no per-card transition). */
 @Composable
 private fun ThumbPlaceholder(modifier: Modifier = Modifier) {
     val accent = LocalAccent.current
+    val xState = LocalShimmerProgress.current
     Box(
-        modifier.background(
-            Brush.verticalGradient(
-                listOf(accent.primary.copy(alpha = 0.10f), Color.White.copy(alpha = 0.03f))
+        modifier
+            .background(
+                Brush.verticalGradient(
+                    listOf(accent.primary.copy(alpha = 0.10f), Color.White.copy(alpha = 0.03f))
+                )
             )
-        )
+            .specularSweep(xState, 0.07f)
     )
 }
 
 @Composable
 fun SkeletonBox(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "skel")
-    val x by transition.animateFloat(
-        initialValue = -1f,
-        targetValue = 2f,
-        animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart),
-        label = "skelX"
-    )
+    val xState = LocalShimmerProgress.current
     Box(
-        modifier.drawWithContent {
-            drawContent()
-            drawRect(
-                Brush.linearGradient(
-                    colors = listOf(Color.White.copy(alpha = 0.03f), Color.White.copy(alpha = 0.10f), Color.White.copy(alpha = 0.03f)),
-                    start = androidx.compose.ui.geometry.Offset(size.width * x, 0f),
-                    end = androidx.compose.ui.geometry.Offset(size.width * x + size.width * 0.6f, size.height)
-                )
-            )
-        }
-        .background(Color.White.copy(alpha = 0.035f))
+        modifier
+            .background(Color.White.copy(alpha = 0.035f))
+            .specularSweep(xState, 0.09f)
     )
 }
 

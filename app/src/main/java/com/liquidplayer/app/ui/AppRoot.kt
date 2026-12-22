@@ -4,6 +4,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,12 +53,16 @@ import com.liquidplayer.app.ui.components.LiquidBackground
 import com.liquidplayer.app.ui.library.FolderScreen
 import com.liquidplayer.app.ui.library.LibraryScreen
 import com.liquidplayer.app.ui.settings.SettingsScreen
+import com.liquidplayer.app.ui.vault.PrivateFolderScreen
 import com.liquidplayer.app.ui.theme.LocalAccent
+import com.liquidplayer.app.ui.theme.LocalReducedMotion
+import com.liquidplayer.app.ui.theme.Motion
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
 
 private const val ROUTE_VIDEO = "video"
 private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_VAULT = "vault"
 
 @Composable
 fun AppRoot(app: LiquidApp) {
@@ -93,19 +101,44 @@ fun AppRoot(app: LiquidApp) {
             )
         } else {
             val navController = rememberNavController()
+            val reduced = LocalReducedMotion.current
 
             // A single library destination: the player, folder and settings screens are pushed on
             // top of it. There is no second tab, so no tab bar is drawn.
+            // Ultra-fast parallax push: 160 ms enter (+8% -> 0, 0.97 -> 1), 120 ms exit (-4%, 1 -> 0.98).
             NavHost(
                 navController = navController,
                 startDestination = ROUTE_VIDEO,
-enterTransition = { fadeIn(tween(176, 24)) },
-                        exitTransition = { fadeOut(tween(120)) }
+                enterTransition = {
+                    val d = Motion.duration(160, reduced)
+                    fadeIn(tween(d, easing = Motion.EnterEase)) +
+                        slideInHorizontally(tween(d, easing = Motion.EnterEase)) { (it * 0.08f).toInt() } +
+                        scaleIn(tween(d, easing = Motion.EnterEase), initialScale = 0.97f)
+                },
+                exitTransition = {
+                    val d = Motion.duration(120, reduced)
+                    fadeOut(tween(d, easing = Motion.ExitEase)) +
+                        slideOutHorizontally(tween(d, easing = Motion.ExitEase)) { -(it * 0.04f).toInt() } +
+                        scaleOut(tween(d, easing = Motion.ExitEase), targetScale = 0.98f)
+                },
+                popEnterTransition = {
+                    val d = Motion.duration(160, reduced)
+                    fadeIn(tween(d, easing = Motion.EnterEase)) +
+                        slideInHorizontally(tween(d, easing = Motion.EnterEase)) { -(it * 0.08f).toInt() } +
+                        scaleIn(tween(d, easing = Motion.EnterEase), initialScale = 0.97f)
+                },
+                popExitTransition = {
+                    val d = Motion.duration(120, reduced)
+                    fadeOut(tween(d, easing = Motion.ExitEase)) +
+                        slideOutHorizontally(tween(d, easing = Motion.ExitEase)) { (it * 0.04f).toInt() } +
+                        scaleOut(tween(d, easing = Motion.ExitEase), targetScale = 0.98f)
+                }
             ) {
                 composable(ROUTE_VIDEO) {
                     LibraryScreen(
                         app = app,
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
+                        onOpenVault = { navController.navigate(ROUTE_VAULT) },
                         onOpenFolder = { id -> navController.navigate("folder/$id") },
                         partialAccess = !Permissions.hasFullAccess(context),
                         onFixAccess = { permissionLauncher.launch(Permissions.required()) }
@@ -113,6 +146,9 @@ enterTransition = { fadeIn(tween(176, 24)) },
                 }
                 composable(ROUTE_SETTINGS) {
                     SettingsScreen(app = app, onBack = { navController.popBackStack() })
+                }
+                composable(ROUTE_VAULT) {
+                    PrivateFolderScreen(app = app, onBack = { navController.popBackStack() })
                 }
                 composable(
                     "folder/{folderId}",

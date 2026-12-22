@@ -3,6 +3,7 @@ package com.liquidplayer.app
 import android.app.Application
 import com.liquidplayer.app.data.PlaybackStore
 import com.liquidplayer.app.data.SettingsStore
+import com.liquidplayer.app.data.VaultStore
 import com.liquidplayer.app.data.VideoRepository
 import com.liquidplayer.app.ui.player.CodecSupport
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +19,8 @@ class LiquidApp : Application() {
         private set
     lateinit var videos: VideoRepository
         private set
+    lateinit var vault: VaultStore
+        private set
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -26,6 +29,7 @@ class LiquidApp : Application() {
         settings = SettingsStore(this)
         playback = PlaybackStore(this)
         videos = VideoRepository(this)
+        vault = VaultStore(this)
         appScope.launch {
             // Warm the MediaCodec probe off the main thread so the player never has to block
             // its first frame on MediaCodecList (HEVC cold start).
@@ -36,6 +40,8 @@ class LiquidApp : Application() {
                 .onFailure { android.util.Log.e("LiquidApp", "settings preload failed", it) }
             runCatching { playback.preload() }
                 .onFailure { android.util.Log.e("LiquidApp", "playback preload failed", it) }
+            runCatching { vault.preload() }
+                .onFailure { android.util.Log.e("LiquidApp", "vault preload failed", it) }
         }
     }
 }

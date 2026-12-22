@@ -16,7 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.liquidplayer.app.LiquidApp
+import com.liquidplayer.app.data.PlaybackStore
 import com.liquidplayer.app.data.VideoItem
 import com.liquidplayer.app.data.formatDuration
 import com.liquidplayer.app.data.formatSize
@@ -46,6 +47,8 @@ import com.liquidplayer.app.ui.components.GlassIconButton
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.components.MetaText
 import com.liquidplayer.app.ui.player.PlayerActivity
+import com.liquidplayer.app.ui.theme.Motion
+import com.liquidplayer.app.ui.theme.StaggeredEntrance
 import com.liquidplayer.app.ui.theme.TextPrimary
 import com.liquidplayer.app.ui.theme.TextSecondary
 
@@ -54,12 +57,13 @@ fun FolderScreen(app: LiquidApp, folderId: Long, onBack: () -> Unit) {
     val context = LocalContext.current
     val videos by app.videos.videos.collectAsStateWithLifecycle()
     val playback by app.playback.entries.collectAsStateWithLifecycle()
+    val hidden by app.vault.hidden.collectAsStateWithLifecycle()
     var actionTarget by remember { mutableStateOf<VideoItem?>(null) }
 
     BackHandler { onBack() }
 
-    val members = remember(videos, folderId) {
-        videos.filter { it.folderId == folderId }
+    val members = remember(videos, hidden, folderId) {
+        videos.filter { it.folderId == folderId && !hidden.contains(PlaybackStore.canonicalKey(it.uri.toString())) }
             .sortedByDescending { it.dateAddedSec }
     }
     val name = members.firstOrNull()?.folderName ?: "Folder"
@@ -111,16 +115,23 @@ fun FolderScreen(app: LiquidApp, folderId: Long, onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(members, key = { it.id }) { video ->
-                    VideoListRow(
-                        video = video,
-                        entry = playback[video.idKey],
-                        onClick = {
-                            val index = members.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
-                            PlayerActivity.launch(context, members, index)
-                        },
-                        onLongClick = { actionTarget = video }
-                    )
+                itemsIndexed(members, key = { _, it -> it.id }) { index, video ->
+                    StaggeredEntrance(index) { mod ->
+                        VideoListRow(
+                            video = video,
+                            entry = playback[video.idKey],
+                            onClick = {
+                                val index = members.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+                                PlayerActivity.launch(context, members, index)
+                            },
+                            onLongClick = { actionTarget = video },
+                            modifier = mod.animateItem(
+                                placementSpec = Motion.snapSpring(),
+                                fadeInSpec = Motion.enterTween(Motion.Fast),
+                                fadeOutSpec = Motion.exitTween(Motion.Instant)
+                            )
+                        )
+                    }
                 }
             }
         }
