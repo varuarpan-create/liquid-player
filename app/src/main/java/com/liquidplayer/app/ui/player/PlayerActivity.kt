@@ -28,19 +28,24 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.ui.PlayerView
 import com.liquidplayer.app.LiquidApp
 import com.liquidplayer.app.data.AppSettings
+import com.liquidplayer.app.data.EnginePreferenceStore
+import com.liquidplayer.app.data.FileFingerprint
 import com.liquidplayer.app.data.PlaybackEntry
 import com.liquidplayer.app.data.ResumeMode
 import com.liquidplayer.app.data.VideoItem
 import com.liquidplayer.app.data.formatDuration
 import com.liquidplayer.app.ui.theme.Accents
 import com.liquidplayer.app.ui.theme.LiquidPlayerTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 @UnstableApi
@@ -56,6 +61,11 @@ class PlayerActivity : ComponentActivity() {
         internal const val EXTRA_HEIGHTS = "extra_heights"
         internal const val EXTRA_START = "extra_start"
         internal const val EXTRA_FROM_START = "extra_from_start"
+        internal const val EXTRA_TAP_AT = "extra_tap_at"
+
+        /** Process-wide cache of container header probes: null = profile not exposed. */
+        private data class HevcProbe(val info: CodecSupport.HevcFileInfo?)
+        private val hevcFileCache = ConcurrentHashMap<String, HevcProbe>()
 
         internal const val CONTROLS_TIMEOUT_MS = 3000L
         private const val PROGRESS_SAVE_MS = 2000L
@@ -87,6 +97,11 @@ class PlayerActivity : ComponentActivity() {
 
         /** Extensions/mimes that mean "this file is (probably) H.265". */
         private val HEVC_EXTENSIONS = setOf("hevc", "h265", "265", "hvc", "hvc1", "hev1")
+
+        /** Name fragments that identify a video decoder (audio decoders are ignored). */
+        private val VIDEO_CODEC_MARKERS = listOf(
+            ".avc", ".hevc", ".h264", ".h265", ".vp8", ".vp9", ".av1", ".mpeg4", ".mpeg2", ".h263", ".vc1"
+        )
 
         private val VLC_MIME_TYPES = setOf(
             "video/x-msvideo", "video/avi", "video/msvideo", "video/x-ms-wmv", "video/ms-asf",
@@ -204,14 +219,17 @@ class PlayerActivity : ComponentActivity() {
     /** What this phone advertises for HEVC; drives engine routing and error text. */
     internal val hevcSupport by lazy { CodecSupport.hevc() }
 
-    /** Wrapper so a null probe result (profile not exposed) can also be cached. */
-    private data class HevcProbe(val info: CodecSupport.HevcFileInfo?)
+    /** Wall clock of the launcher tap, for end-to-end startup timing logs. */
+    internal var tapAt: Long = 0L
 
-    /**
-     * HEVC profile of each file, read once from the container header on IO and cached. A null
-     * value is cached too (profile not exposed), so a file is never probed twice.
-     */
-    private val hevcFileCache = ConcurrentHashMap<String, HevcProbe>()
+    /** Last video decoder name reported by Media3, used to persist hw/sw success. */
+    private var lastVideoDecoderName: String? = null
+
+    /** True when the saved result for the current file asks for software decoding. */
+    internal var preferSoftwareForCurrent: Boolean = false
+
+    /** Cached size + modified time per URI, so engine lookups never query twice. */
+    private val fingerprintCache = ConcurrentHashMap<String, FileFingerprint>()
 
     /** Guards an async pre-start probe: a newer playIndex/onNewIntent cancels the old one. */
     private var startGeneration = 0
@@ -247,12 +265,19 @@ class PlayerActivity : ComponentActivity() {
         ui.total = 1
         ui.error = null
         applySmartOrientation(0)
+        probeHevcAsync(0)
         bindQueue(0)
         startPlaybackAt(0)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        tapAt = intent.getLongExtra(EXTRA_TAP_AT, 0L)
+        val createdNow = System.currentTimeMillis()
+        android.util.Log.i(
+            "PlayerTiming",
+            "activity created" + if (tapAt > 0L) " +${createdNow - tapAt}ms" else ""
+        )
         uris = intent.getStringArrayListExtra(EXTRA_URIS) ?: emptyList()
         titles = intent.getStringArrayListExtra(EXTRA_TITLES) ?: emptyList()
         folders = intent.getStringArrayListExtra(EXTRA_FOLDERS) ?: emptyList()
@@ -270,6 +295,9 @@ class PlayerActivity : ComponentActivity() {
         // Pick the window orientation from the real video dimensions before anything is drawn,
         // so a movie opens straight into landscape and a vertical clip into portrait.
         applySmartOrientation(start)
+        // Start the HEVC container probe on IO right away. It never blocks the UI thread or
+        // other files; the result is cached for the routing and watchdog decisions.
+        probeHevcAsync(start)
 
         val initialSettings = app.settings.state.value
         if (!initialSettings.audioOnlyBackground) {
@@ -330,21 +358,22 @@ class PlayerActivity : ComponentActivity() {
     // ---------------------------------------------------------------- engine
 
     private fun buildPlayer() {
-        buildPlayer(softwareFirst = true)
+        buildPlayer(softwareFirst = false)
         ui.engineLabel = exoLabel()
         // LibVLC is created lazily only when the engine routing actually picks it, so a normal
         // ExoPlayer file does not pay LibVLC native startup on the main thread.
     }
 
-    /** Every ExoPlayer instance is software-first now. */
-    private fun exoLabel(): String = "ExoPlayer · SW"
+    /** Hardware decoding is the default; the saved engine result may ask for software. */
+    private fun exoLabel(): String = "ExoPlayer"
 
     /**
-     * Builds (or rebuilds) the ExoPlayer instance with software decoders always first.
-     * Platform software decoders sit in front of the hardware ones; hardware stays at the end
-     * of the list only as a last resort for a codec that has no software decoder.
+     * Builds (or rebuilds) the ExoPlayer instance. Hardware decoders come first and Media3
+     * decoder fallback is enabled, so a codec that fails on hardware falls to the software
+     * decoder without restarting the player. Software-first is only used when it is explicitly
+     * requested (saved per-file result or the user's decoder setting).
      */
-    private fun buildPlayer(softwareFirst: Boolean) {
+    private fun buildPlayer(softwareFirst: Boolean = preferSoftwareForCurrent) {
         val settings = app.settings.state.value
         val renderers = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
@@ -353,7 +382,7 @@ class PlayerActivity : ComponentActivity() {
             val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunnel)
             val software = all.filter { isSoftwareCodec(it.name) }
             val hardware = all.filterNot { isSoftwareCodec(it.name) }
-            val merged = software + hardware
+            val merged = if (softwareFirst) software + hardware else hardware + software
             if (merged.isEmpty()) all else merged
         }
         renderers.setMediaCodecSelector(ordered)
@@ -369,6 +398,16 @@ class PlayerActivity : ComponentActivity() {
             )
             repeatMode = if (settings.loopSingle) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             addListener(playerListener)
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onVideoDecoderInitialized(
+                    eventTime: AnalyticsListener.EventTime,
+                    decoderName: String,
+                    initializedTimestampMs: Long,
+                    initializationDurationMs: Long
+                ) {
+                    lastVideoDecoderName = decoderName
+                }
+            })
         }
 
         val view = playerView ?: (layoutInflater.inflate(com.liquidplayer.app.R.layout.player_surface, null) as PlayerView).also {
@@ -470,8 +509,9 @@ class PlayerActivity : ComponentActivity() {
             Uri.parse(uriKey),
             target,
             ui.speed,
-            // Allow LibVLC hardware decoding first; VlcEngine falls back once to software.
-            false,
+            // Use the saved decoder for this file; otherwise LibVLC tries hardware first and
+            // falls back to software once on error.
+            preferSoftwareForCurrent,
             ui.subtitlesEnabled,
             wasPlaying,
             trustedDurMs = entry?.durationMs ?: 0L,
@@ -607,17 +647,15 @@ class PlayerActivity : ComponentActivity() {
         buildPlayer(softwareFirst)
         val view = playerView
         if (view != null && !vlcActive) view.player = player
-        bindQueue(index)
+        bindQueue(index, position)
         applyAspect(ui.aspect)
-        player.prepare()
+        pendingReadySeekMs = 0L
         if (position > 0L) {
-            pendingReadySeekMs = position
             resumeCtl.arm(position)
-            player.playWhenReady = false
-        } else {
-            pendingReadySeekMs = 0L
-            player.playWhenReady = true
+            resumeCtl.allowBackwardSave()
         }
+        player.prepare()
+        player.playWhenReady = true
         ui.engineLabel = exoLabel()
         armVideoWatchdog(index)
         beginLoadWatch(index, ui.engineLabel)
@@ -625,13 +663,16 @@ class PlayerActivity : ComponentActivity() {
 
     // ------------------------------------------------------- engine routing
 
-    /** True when the file at [index] looks like H.265 from its mime type or extension. */
+    /** True when the file at [index] is H.265 from mime, extension or container probe. */
     internal fun isHevc(index: Int): Boolean {
         val mime = mimes.getOrElse(index) { "" }.lowercase().substringBefore(';')
         if (mime == CodecSupport.MIME_HEVC || mime == "video/x-h265" || mime == "video/h265") return true
         val name = names.getOrElse(index) { uris.getOrElse(index) { "" } }
         val ext = name.substringAfterLast('.', "").lowercase().substringBefore('?')
-        return ext in HEVC_EXTENSIONS
+        if (ext in HEVC_EXTENSIONS) return true
+        // MKV files often arrive as video/x-matroska with an .mkv name. The cached probe is
+        // the only reliable signal for those; an unknown (null) result returns false.
+        return hevcFileInfo(index) != null
     }
 
     internal fun hevcFileInfo(index: Int): CodecSupport.HevcFileInfo? {
@@ -639,10 +680,66 @@ class PlayerActivity : ComponentActivity() {
         return hevcFileCache[uriKey]?.info
     }
 
+    /**
+     * Probes the container header off the main thread and caches the result (including a null
+     * "profile not exposed" result). Does not block prepare or playback of this or other files.
+     */
+    internal fun probeHevcAsync(index: Int) {
+        val uriKey = uris.getOrNull(index) ?: return
+        if (hevcFileCache.containsKey(uriKey)) return
+        val uri = runCatching { Uri.parse(uriKey) }.getOrNull() ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (hevcFileCache.containsKey(uriKey)) return@launch
+            val info = runCatching { CodecSupport.probeHevcFile(this@PlayerActivity, uri) }.getOrNull()
+            hevcFileCache[uriKey] = HevcProbe(info)
+            withContext(Dispatchers.Main) {
+                android.util.Log.i(
+                    "PlayerActivity",
+                    "hevc probe: ${info?.summary() ?: "unknown profile"} " +
+                        "file=${names.getOrElse(index) { uriKey }}"
+                )
+            }
+        }
+    }
+
+    /**
+     * Saved engine + decoder result for this exact file version (URI + size + modified).
+     * The fingerprint query is cached per URI, so it runs once per file per process.
+     */
+    internal fun savedEnginePref(index: Int): com.liquidplayer.app.data.EnginePreference? {
+        val uriKey = uris.getOrNull(index) ?: return null
+        val fp = fingerprintFor(uriKey) ?: return null
+        return app.enginePrefs.get(uriKey, fp.size, fp.modified)
+    }
+
+    private fun fingerprintFor(uriKey: String): FileFingerprint? {
+        fingerprintCache[uriKey]?.let { return it }
+        val uri = runCatching { Uri.parse(uriKey) }.getOrNull() ?: return null
+        val fp = runCatching { EnginePreferenceStore.fingerprint(this, uri) }.getOrNull() ?: return null
+        fingerprintCache[uriKey] = fp
+        return fp
+    }
+
+    /** Writes which engine and decoder produced a first frame for the current file. */
+    internal fun recordEngineSuccess(index: Int, engine: String, decoder: String) {
+        val uriKey = uris.getOrNull(index) ?: return
+        val fp = fingerprintFor(uriKey) ?: return
+        app.enginePrefs.put(uriKey, fp.size, fp.modified, engine, decoder)
+        android.util.Log.i(
+            "PlayerActivity",
+            "engine saved: $engine/$decoder file=${names.getOrElse(index) { uriKey }}"
+        )
+    }
+
+    internal fun tapElapsedMs(): Long =
+        if (tapAt > 0L) System.currentTimeMillis() - tapAt else 0L
+
     private fun routeToVlc(index: Int): Boolean {
         val name = names.getOrElse(index) { uris.getOrElse(index) { "" } }
         val mime = mimes.getOrElse(index) { "" }.lowercase()
-        return engineCoordinator.routeToVlc(index, name, mime, VLC_EXTENSIONS, VLC_MIME_TYPES)
+        if (engineCoordinator.routeToVlc(index, name, mime, VLC_EXTENSIONS, VLC_MIME_TYPES)) return true
+        // Same file version that LibVLC played last time: skip the slow ExoPlayer attempt.
+        return savedEnginePref(index)?.engine == EnginePreferenceStore.ENGINE_VLC
     }
 
     private fun ensureVlc(): VlcEngine? {
@@ -659,6 +756,14 @@ class PlayerActivity : ComponentActivity() {
             if (playing) {
                 ui.isBuffering = false
                 clearLoadWatch()
+                if (vlcActive) {
+                    recordEngineSuccess(
+                        ui.index,
+                        EnginePreferenceStore.ENGINE_VLC,
+                        if (engine.softwareDecoding) EnginePreferenceStore.DECODER_SW
+                        else EnginePreferenceStore.DECODER_HW
+                    )
+                }
             }
             if (!playing && engine.lengthMs() > 0L) clearLoadWatch()
             if (vlcActive) {
@@ -840,11 +945,16 @@ class PlayerActivity : ComponentActivity() {
             ResumeAction.START -> Unit
         }
         ui.isBuffering = true
+        android.util.Log.i(
+            "PlayerTiming",
+            "prepare engine=LibVLC +${tapElapsedMs()}ms start=${startMs}ms " +
+                "file=${names.getOrElse(ui.index) { uriKey }}"
+        )
         engine.load(
             Uri.parse(uriKey),
             startMs,
             ui.speed,
-            false,
+            preferSoftwareForCurrent,
             ui.subtitlesEnabled,
             autoplay,
             trustedDurMs = entry?.durationMs ?: 0L,
@@ -894,7 +1004,7 @@ class PlayerActivity : ComponentActivity() {
         return builder.build()
     }
 
-    private fun bindQueue(start: Int) {
+    private fun bindQueue(start: Int, startPositionMs: Long = 0L) {
         ui.index = start
         ui.total = uris.size
         ui.title = titles.getOrElse(start) { "Video" }
@@ -907,7 +1017,9 @@ class PlayerActivity : ComponentActivity() {
         audioEffects.setBoostPercent(ui.boostPercent)
         subtitleManager.applySavedDelay(entry?.subDelaySec ?: 0f)
         val items = uris.indices.map { i -> buildMediaItem(i) }
-        if (!vlcActive) player.setMediaItems(items, start, 0L)
+        // Pass the resume position to the player before prepare(). Media3 opens the source at
+        // that position straight away instead of decoding from 0 and seeking after READY.
+        if (!vlcActive) player.setMediaItems(items, start, startPositionMs.coerceAtLeast(0L))
         if (!vlcActive) player.setPlaybackSpeed(ui.speed)
     }
 
@@ -931,8 +1043,15 @@ class PlayerActivity : ComponentActivity() {
             app.playback.clearPosition(uriKey)
             resumeCtl.allowBackwardSave()
         }
-        if (player.mediaItemCount == 0 || player.currentMediaItemIndex != start) bindQueue(start)
         val decision = PlayerController.decideResume(entry, s.resumeMode, startFromZero)
+        val startAt = if (decision.action == ResumeAction.RESUME) decision.startMs else 0L
+        lastVideoDecoderName = null
+        bindQueue(start, startAt)
+        android.util.Log.i(
+            "PlayerTiming",
+            "prepare engine=${exoLabel()} +${tapElapsedMs()}ms start=${startAt}ms " +
+                "file=${names.getOrElse(start) { uriKey }}"
+        )
         player.prepare()
         beginLoadWatch(start, exoLabel())
         when (decision.action) {
@@ -942,10 +1061,11 @@ class PlayerActivity : ComponentActivity() {
                 player.playWhenReady = decision.autoplay
             }
             ResumeAction.RESUME -> {
-                pendingReadySeekMs = decision.startMs
+                // The start position is already in setMediaItems; no seek after READY.
+                pendingReadySeekMs = 0L
                 resumeCtl.arm(decision.startMs)
                 resumedFor = uriKey
-                player.playWhenReady = false
+                player.playWhenReady = decision.autoplay
             }
             ResumeAction.ASK -> {
                 pendingReadySeekMs = 0L
@@ -975,6 +1095,15 @@ class PlayerActivity : ComponentActivity() {
         player.playWhenReady = true
     }
 
+    /** Logs the first frame and saves which decoder worked for this file version. */
+    internal fun onExoFirstFrame() {
+        recordEngineSuccess(
+            ui.index,
+            EnginePreferenceStore.ENGINE_EXO,
+            if (lastVideoDecoderWasSoftware()) EnginePreferenceStore.DECODER_SW else EnginePreferenceStore.DECODER_HW
+        )
+    }
+
     /** Single entry point for opening a queue item. */
     private fun startPlaybackAt(index: Int) {
         if (index !in uris.indices) return
@@ -985,6 +1114,9 @@ class PlayerActivity : ComponentActivity() {
     private fun beginSelectedEngine(index: Int, gen: Int) {
         if (gen != startGeneration || isFinishing || isDestroyed) return
         if (index !in uris.indices) return
+        probeHevcAsync(index)
+        val saved = savedEnginePref(index)
+        preferSoftwareForCurrent = saved?.decoder == EnginePreferenceStore.DECODER_SW
         applyEngineFor(index)
         val info = hevcFileInfo(index)
         android.util.Log.i(
@@ -1042,6 +1174,7 @@ class PlayerActivity : ComponentActivity() {
         windowCtl.applyBrightness(entry?.brightness?.takeIf { it > 0f } ?: -1f)
         ui.index = index
         applySmartOrientation(index)
+        probeHevcAsync(index)
         ui.title = titles.getOrElse(index) { "Video" }
         ui.folder = folders.getOrElse(index) { "" }
         ui.duration = entry?.durationMs ?: 0L
@@ -1278,8 +1411,16 @@ class PlayerActivity : ComponentActivity() {
         VideoOrientation.apply(this, landscape)
     }
 
-    private fun isSoftwareCodec(name: String): Boolean {
+    private fun isSoftwareCodec(name: String): Boolean = CodecSupport.isSoftwareCodec(name)
+
+    /** True for decoder names that belong to a video codec, not an audio one. */
+    private fun isVideoDecoderName(name: String): Boolean {
         val n = name.lowercase()
-        return n.startsWith("c2.android.") || n.startsWith("omx.google.") || n.startsWith("c2.google.")
+        return VIDEO_CODEC_MARKERS.any { n.contains(it) }
+    }
+
+    internal fun lastVideoDecoderWasSoftware(): Boolean {
+        val name = lastVideoDecoderName ?: return preferSoftwareForCurrent
+        return isSoftwareCodec(name)
     }
 }

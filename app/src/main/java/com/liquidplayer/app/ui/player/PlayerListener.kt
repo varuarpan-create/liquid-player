@@ -24,6 +24,7 @@ internal fun PlayerActivity.createPlayerListener(): Player.Listener = object : P
         ui.isBuffering = state == Player.STATE_BUFFERING
         when (state) {
             Player.STATE_READY -> {
+                android.util.Log.i("PlayerTiming", "READY +${tapElapsedMs()}ms pos=${player.currentPosition}")
                 clearLoadWatch()
                 ui.duration = player.duration.coerceAtLeast(0L)
                 applyPendingExoSeek()
@@ -85,6 +86,12 @@ internal fun PlayerActivity.createPlayerListener(): Player.Listener = object : P
                 "first frame rendered in ${took}ms hevc=${isHevc(ui.index)} pos=${player.currentPosition} " +
                     "file=${names.getOrElse(ui.index) { uris.getOrElse(ui.index) { "" } }}"
             )
+            android.util.Log.i(
+                "PlayerTiming",
+                "first frame +${tapElapsedMs()}ms pos=${player.currentPosition} " +
+                    "decoder=${lastVideoDecoderWasSoftware()}"
+            )
+            onExoFirstFrame()
         }
     }
 

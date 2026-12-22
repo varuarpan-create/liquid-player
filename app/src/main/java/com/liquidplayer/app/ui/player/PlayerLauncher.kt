@@ -11,8 +11,10 @@ internal object PlayerLauncher {
 
     fun launch(context: Context, videos: List<VideoItem>, index: Int, forceStart: Boolean = false) {
         if (videos.isEmpty()) return
+        android.util.Log.i("PlayerTiming", "tap")
         val safeIndex = index.coerceIn(0, videos.lastIndex)
         val intent = Intent(context, PlayerActivity::class.java)
+            .putExtra(PlayerActivity.EXTRA_TAP_AT, System.currentTimeMillis())
             .putStringArrayListExtra(PlayerActivity.EXTRA_URIS, ArrayList(videos.map { it.uri.toString() }))
             .putStringArrayListExtra(PlayerActivity.EXTRA_TITLES, ArrayList(videos.map { it.title }))
             .putStringArrayListExtra(PlayerActivity.EXTRA_FOLDERS, ArrayList(videos.map { it.folderName }))
@@ -34,6 +36,7 @@ internal object PlayerLauncher {
             }
         }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "Video"
         val intent = Intent(context, PlayerActivity::class.java)
+            .putExtra(PlayerActivity.EXTRA_TAP_AT, System.currentTimeMillis())
             .putStringArrayListExtra(PlayerActivity.EXTRA_URIS, arrayListOf(uri.toString()))
             .putStringArrayListExtra(PlayerActivity.EXTRA_TITLES, arrayListOf(name.substringBeforeLast('.')))
             .putStringArrayListExtra(PlayerActivity.EXTRA_FOLDERS, arrayListOf("Opened file"))

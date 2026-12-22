@@ -3,7 +3,7 @@
 A premium AMOLED "liquid glass" video player for Android. Kotlin, Jetpack Compose, Media3
 (ExoPlayer) with an embedded LibVLC engine. Video only: no music features and no playlist tab.
 
-Version 2.5, versionCode 22. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
+Version 2.6, versionCode 23. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
 `targetSdk 35`.
 
 ## Build
@@ -132,6 +132,17 @@ app/src/main/java/com/liquidplayer/app/
 - Continue Watching row at the top of the library shows the most recent unfinished videos with
   their progress bars, plus a Folders jump button and a draggable fast-scroll rail.
 
+## v2.6 changelog
+
+Startup speed for large HEVC files:
+
+- ExoPlayer now uses hardware decoders first with Media3 decoder fallback enabled; software is the fallback. The black-screen watchdog and LibVLC handoff stay.
+- MKV HEVC files are detected by a container header probe on `Dispatchers.IO`, cached per URI. Unknown profile is treated as "try ExoPlayer".
+- Per-file engine memory: the working engine and decoder are saved by URI + size + modified time, so the next open skips a failing ExoPlayer attempt or uses the decoder that worked.
+- ExoPlayer gets the resume position in `setMediaItems(items, start, resumeMs)` before `prepare()` instead of seeking after READY. Resume protection and the Ask mode stay.
+- LibVLC initial resume uses `:start-time` and a fast pending seek only when `:start-time` did not land. The slow precise seek is kept for user seeks only.
+- Startup timing logs under the `PlayerTiming` tag: tap, activity created, prepare, READY, first frame.
+
 ## v2.5 changelog
 
 - Exact seek: new "Exact Seek (Frame-Accurate)" setting (default ON), persisted in DataStore.
@@ -210,11 +221,15 @@ These items could not be checked on a device or emulator in the build environmen
 
 ## Notes and limits
 
-- ExoPlayer always runs software decoders first (`c2.android.*`, `omx.google.*` before
-  hardware as a last resort). LibVLC tries hardware decoding first when allowed and falls
-  back once to software at the current position on error.
-- Repair chain on decode failure / no first frame / stall: ExoPlayer software-first ->
+- ExoPlayer runs hardware decoders first with Media3 decoder fallback enabled, so software
+  is the fallback. A per-file saved result (URI + size + modified time) can ask for software
+  or route the file straight to LibVLC next time. LibVLC tries hardware decoding first when
+  allowed and falls back once to software at the current position on error.
+- Repair chain on decode failure / no first frame / stall: ExoPlayer ->
   embedded LibVLC -> error card with Retry, VLC engine and Open externally.
+- MKV HEVC is detected by a container header probe on `Dispatchers.IO` (cached per URI);
+  an unknown profile is treated as "try ExoPlayer". ExoPlayer gets the resume position in
+  `setMediaItems(items, start, resumeMs)` before `prepare()`.
 - MediaStore `content://` files are opened through a real file descriptor in LibVLC and kept
   open for the session. External subtitles are copied to the cache for LibVLC.
 - Decoder limits are physical. A codec with no decoder on the device (some AV1, VP9 profile
