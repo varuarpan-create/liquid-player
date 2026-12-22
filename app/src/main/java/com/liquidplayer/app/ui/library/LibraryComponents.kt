@@ -4,6 +4,7 @@ package com.liquidplayer.app.ui.library
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -81,6 +82,7 @@ import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassIconButton
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.components.ChipLabel
+import com.liquidplayer.app.ui.components.glowAndVibrateOnTap
 import com.liquidplayer.app.ui.components.MetaText
 import com.liquidplayer.app.ui.components.SkeletonBox
 import com.liquidplayer.app.ui.components.VideoThumb
@@ -144,9 +146,11 @@ internal fun RecentContent(
                     ) {
                         itemsIndexed(recent, key = { _, it -> "rec-${it.id}" }) { index, video ->
                             val entry = playback[video.idKey]
+                            val interaction = remember { MutableInteractionSource() }
                             StaggeredEntrance(index) { mod ->
                                 Column(
                                     mod
+                                        .glowAndVibrateOnTap(interaction, cornerRadius = 20.dp)
                                         .animateItem(
                                             placementSpec = Motion.snapSpring(),
                                             fadeInSpec = Motion.enterTween(Motion.Fast),
@@ -155,6 +159,8 @@ internal fun RecentContent(
                                         .width(216.dp)
                                         .clip(RoundedCornerShape(20.dp))
                                         .combinedClickable(
+                                            interactionSource = interaction,
+                                            indication = null,
                                             onClick = { onClick(video) },
                                             onLongClick = { onLongClick(video) }
                                         )
@@ -175,9 +181,25 @@ internal fun RecentContent(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    MetaText(
-                                        "Resume at " + com.liquidplayer.app.data.formatDuration(entry?.positionMs ?: 0L)
-                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    GlassPill {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(LocalAccent.current.primary)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            Text(
+                                                "Resume at " + com.liquidplayer.app.data.formatDuration(entry?.positionMs ?: 0L),
+                                                color = TextSecondary,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -291,6 +313,7 @@ fun FolderRow(folder: VideoFolder, modifier: Modifier = Modifier, onClick: () ->
                     .size(width = 92.dp, height = 58.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, LocalAccent.current.primary.copy(alpha = 0.38f), RoundedCornerShape(14.dp))
             ) {
                 val cover = folder.coverUri
                 if (cover != null) {
@@ -309,9 +332,31 @@ fun FolderRow(folder: VideoFolder, modifier: Modifier = Modifier, onClick: () ->
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                MetaText("${folder.count} videos  ·  ${formatSize(folder.totalSizeBytes)}")
+                Spacer(Modifier.height(5.dp))
+                GlassPill {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(LocalAccent.current.primary)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            "${folder.count} videos  ·  ${formatSize(folder.totalSizeBytes)}",
+                            color = TextSecondary,
+                            fontSize = 10.5.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
-            Icon(Icons.Rounded.Folder, null, tint = TextSecondary.copy(alpha = 0.5f), modifier = Modifier.size(18.dp))
+            Icon(
+                Icons.Rounded.Folder,
+                null,
+                tint = LocalAccent.current.primary.copy(alpha = 0.85f),
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }
@@ -323,11 +368,15 @@ fun VideoGridCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
         Modifier
             .fillMaxWidth()
+            .glowAndVibrateOnTap(interaction, cornerRadius = 20.dp)
             .clip(RoundedCornerShape(20.dp))
             .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
                 onClick = onClick,
                 onLongClick = onLongClick
             )

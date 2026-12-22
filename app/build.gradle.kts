@@ -35,8 +35,8 @@ android {
         applicationId = "com.liquidplayer.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 21
-        versionName = "2.4"
+        versionCode = 22
+        versionName = "2.5"
         vectorDrawables { useSupportLibrary = true }
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

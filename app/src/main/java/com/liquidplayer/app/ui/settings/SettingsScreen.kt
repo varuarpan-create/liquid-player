@@ -10,7 +10,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,6 +58,7 @@ import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassIconButton
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.components.ChipLabel
+import com.liquidplayer.app.ui.components.glowAndVibrateOnTap
 import com.liquidplayer.app.ui.theme.Accents
 import com.liquidplayer.app.ui.theme.LocalAccent
 import com.liquidplayer.app.ui.theme.LocalReducedMotion
@@ -157,6 +158,13 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                         subtitle = "Continue with the next video in the list when one ends",
                         checked = settings.autoplayNext,
                         onChange = { app.settings.setAutoplayNext(it) }
+                    )
+                    Divider()
+                    SwitchRow(
+                        title = "Exact Seek (Frame-Accurate)",
+                        subtitle = "LibVLC decodes to the exact second instead of snapping to the nearest keyframe",
+                        checked = settings.exactSeek,
+                        onChange = { app.settings.setExactSeek(it) }
                     )
                     Divider()
                     ChipsRow(
@@ -304,21 +312,42 @@ fun SettingsScreen(app: LiquidApp, onBack: () -> Unit) {
                             Accents.forEachIndexed { index, accent ->
                                 val selected = settings.accentIndex == index
                                 val pop = rememberTogglePop(selected, reduced)
+                                val interaction = remember { MutableInteractionSource() }
                                 Box(
                                     Modifier
-                                        .graphicsLayer { scaleX = pop; scaleY = pop }
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            Brush.linearGradient(listOf(accent.primary, accent.secondary))
+                                        .size(40.dp)
+                                        .glowAndVibrateOnTap(
+                                            interaction = interaction,
+                                            onClick = { app.settings.setAccent(index) },
+                                            cornerRadius = 100.dp,
+                                            pressScale = false
                                         )
-                                        .border(
-                                            width = if (selected) 2.dp else 1.dp,
-                                            color = if (selected) Color.White else Color.White.copy(alpha = 0.18f),
-                                            shape = CircleShape
+                                        .graphicsLayer { scaleX = pop; scaleY = pop },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (selected) {
+                                        // Glowing ring around the active swatch.
+                                        Box(
+                                            Modifier
+                                                .size(40.dp)
+                                                .clip(CircleShape)
+                                                .background(accent.glow.copy(alpha = 0.30f))
                                         )
-                                        .clickable { app.settings.setAccent(index) }
-                                )
+                                    }
+                                    Box(
+                                        Modifier
+                                            .size(if (selected) 34.dp else 30.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(listOf(accent.primary, accent.secondary))
+                                            )
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = if (selected) accent.glow else Color.White.copy(alpha = 0.18f),
+                                                shape = CircleShape
+                                            )
+                                    )
+                                }
                             }
                         }
                     }
@@ -422,7 +451,19 @@ private fun SwitchRow(
     enabled: Boolean = true,
     onChange: (Boolean) -> Unit
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .glowAndVibrateOnTap(
+                interaction = interaction,
+                onClick = { if (enabled) onChange(!checked) },
+                enabled = enabled,
+                cornerRadius = 14.dp,
+                pressScale = false
+            )
+    ) {
         Column(Modifier.weight(1f)) {
             Text(
                 title,
@@ -439,7 +480,7 @@ private fun SwitchRow(
         Box(Modifier.graphicsLayer { scaleX = pop; scaleY = pop }) {
             Switch(
                 checked = checked,
-                onCheckedChange = onChange,
+                onCheckedChange = null,
                 enabled = enabled,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,

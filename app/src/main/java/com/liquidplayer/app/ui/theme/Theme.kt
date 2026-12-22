@@ -18,9 +18,13 @@ import androidx.compose.ui.unit.sp
 
 data class Accent(val name: String, val primary: Color, val secondary: Color, val glow: Color)
 
+// Vibrant glowing orange tokens for the default Liquid Player theme.
+val GlowOrange = Color(0xFFFF6B00)
+val GlowOrangeBright = Color(0xFFFF8800)
+
 val Accents = listOf(
-    // Orange is the default Liquid Player accent (dark black + orange, index 0).
-    Accent("Orange", Color(0xFFFF8A2B), Color(0xFFFFB25E), Color(0xFFFF7A1A)),
+    // Orange is the default Liquid Player accent (pitch black + glowing orange, index 0).
+    Accent("Orange", GlowOrange, GlowOrangeBright, GlowOrangeBright),
     Accent("Violet", Color(0xFF8B6BFF), Color(0xFF4FC3FF), Color(0xFF7C5CFF)),
     Accent("Cyan", Color(0xFF35D6FF), Color(0xFF6E8CFF), Color(0xFF29C5F6)),
     Accent("Mint", Color(0xFF3BE8A8), Color(0xFF5AD8FF), Color(0xFF2FD69A)),

@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -253,8 +254,12 @@ fun GlassCard(
     val press = if (interactionSource != null) rememberPressMotion(interactionSource, reduced, 0.95f) else null
     val scale = press?.first ?: 1f
     val sheen = press?.second ?: 0f
+    val tapFeedback = if (interactionSource != null) {
+        Modifier.glowAndVibrateOnTap(interactionSource, cornerRadius = 24.dp, pressScale = false)
+    } else Modifier
     Box(
         modifier
+            .then(tapFeedback)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -338,7 +343,14 @@ fun GlassPill(
         g
     } else if (selected) 0.8f else 0f
 
-    Box(modifier.graphicsLayer { scaleX = scale; scaleY = scale }) {
+    val tapFeedback = Modifier.glowAndVibrateOnTap(
+        interaction = interaction,
+        onClick = onClick,
+        enabled = onClick != null,
+        cornerRadius = 100.dp,
+        pressScale = false
+    )
+    Box(modifier.then(tapFeedback).graphicsLayer { scaleX = scale; scaleY = scale }) {
         if (selectedAnim > 0f) {
             Box(
                 Modifier
@@ -362,9 +374,6 @@ fun GlassPill(
                 .clip(shape)
                 .background(Brush.horizontalGradient(listOf(fillStart, fillEnd)))
                 .border(1.dp, rimColor, shape)
-                .then(
-                    if (onClick != null) Modifier.clickableNoRipple(interaction, onClick) else Modifier
-                )
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -399,6 +408,12 @@ fun GlassIconButton(
     Box(
         modifier
             .size(size)
+            .glowAndVibrateOnTap(
+                interaction = interaction,
+                onClick = onClick,
+                cornerRadius = 100.dp,
+                pressScale = false
+            )
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(CircleShape)
             .background(
@@ -406,8 +421,7 @@ fun GlassIconButton(
                     listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.05f))
                 )
             )
-            .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-            .clickableNoRipple(interaction, onClick),
+            .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape),
         contentAlignment = Alignment.Center
     ) {
         Box(Modifier.matchParentSize().drawBehind { drawSpecularSheen(sheen) })
@@ -501,21 +515,35 @@ fun VideoThumb(
             }
         }
         if (progress > 0f) {
-            Box(
+            val accent = LocalAccent.current
+            // Glowing orange progress line with a bright thumb dot at the resume point.
+            Canvas(
                 Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 5.dp)
-                    .height(2.5.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color.White.copy(alpha = 0.25f))
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .height(8.dp)
             ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth(progress.coerceIn(0f, 1f))
-                        .height(2.5.dp)
-                        .background(LocalAccent.current.primary)
+                val p = progress.coerceIn(0f, 1f)
+                val cy = size.height / 2f
+                val barH = 3.dp.toPx()
+                val r = CornerRadius(barH / 2f)
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.22f),
+                    topLeft = Offset(0f, cy - barH / 2f),
+                    size = Size(size.width, barH),
+                    cornerRadius = r
                 )
+                val barW = size.width * p
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(listOf(accent.primary, accent.secondary)),
+                    topLeft = Offset(0f, cy - barH / 2f),
+                    size = Size(barW, barH),
+                    cornerRadius = r
+                )
+                val dotX = barW.coerceIn(0f, size.width)
+                drawCircle(accent.glow.copy(alpha = 0.40f), radius = 6.dp.toPx(), center = Offset(dotX, cy))
+                drawCircle(Color.White, radius = 2.4.dp.toPx(), center = Offset(dotX, cy))
             }
         }
     }

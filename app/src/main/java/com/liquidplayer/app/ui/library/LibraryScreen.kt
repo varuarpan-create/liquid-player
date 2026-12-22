@@ -5,6 +5,7 @@ package com.liquidplayer.app.ui.library
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,6 +78,7 @@ import com.liquidplayer.app.ui.components.ChipLabel
 import com.liquidplayer.app.ui.components.MetaText
 import com.liquidplayer.app.ui.components.SkeletonBox
 import com.liquidplayer.app.ui.components.VideoThumb
+import com.liquidplayer.app.ui.components.glowAndVibrateOnTap
 import com.liquidplayer.app.ui.player.PlayerActivity
 import com.liquidplayer.app.ui.theme.LocalAccent
 import com.liquidplayer.app.ui.theme.TextPrimary
@@ -160,6 +162,7 @@ fun LibraryScreen(
     }
 
     var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
+    val manageInteraction = remember { MutableInteractionSource() }
 
     fun play(list: List<VideoItem>, item: VideoItem) {
         val index = list.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
@@ -314,7 +317,12 @@ fun LibraryScreen(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .combinedClickable(onClick = onFixAccess, onLongClick = onFixAccess)
+                                .glowAndVibrateOnTap(
+                                    interaction = manageInteraction,
+                                    onClick = onFixAccess,
+                                    cornerRadius = 8.dp,
+                                    pressScale = false
+                                )
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }

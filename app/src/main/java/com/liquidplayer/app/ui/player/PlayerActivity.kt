@@ -59,6 +59,10 @@ class PlayerActivity : ComponentActivity() {
 
         internal const val CONTROLS_TIMEOUT_MS = 3000L
         private const val PROGRESS_SAVE_MS = 2000L
+        /** A LibVLC seek counts as landed when the clock is within this distance of the target. */
+        private const val USER_SEEK_TOLERANCE_MS = 1000L
+        /** Safety timeout so the seekbar gate never sticks if LibVLC sends no time event. */
+        private const val USER_SEEK_TIMEOUT_MS = 1500L
         /** How long a live gesture readout stays on screen after the finger leaves. */
         internal const val HUD_HOLD_MS = 600L
 
@@ -214,6 +218,13 @@ class PlayerActivity : ComponentActivity() {
 
     internal var resumedFor: String? = null
 
+    /** True from a user seek until LibVLC confirms the target position (or the 1.5 s timeout). */
+    internal var isUserSeeking: Boolean = false
+    private var userSeekTargetMs: Long = 0L
+    private val userSeekTimeout = Runnable {
+        if (isUserSeeking) finishUserSeek(positionNow())
+    }
+
     /**
      * Saved position waiting for ExoPlayer to reach READY with a real duration.
      */
@@ -235,6 +246,7 @@ class PlayerActivity : ComponentActivity() {
         ui.index = 0
         ui.total = 1
         ui.error = null
+        applySmartOrientation(0)
         bindQueue(0)
         startPlaybackAt(0)
     }
@@ -255,6 +267,9 @@ class PlayerActivity : ComponentActivity() {
         }
         val start = intent.getIntExtra(EXTRA_START, 0).coerceIn(0, uris.lastIndex)
         startFromZero = intent.getBooleanExtra(EXTRA_FROM_START, false)
+        // Pick the window orientation from the real video dimensions before anything is drawn,
+        // so a movie opens straight into landscape and a vertical clip into portrait.
+        applySmartOrientation(start)
 
         val initialSettings = app.settings.state.value
         if (!initialSettings.audioOnlyBackground) {
@@ -450,6 +465,7 @@ class PlayerActivity : ComponentActivity() {
             resumeCtl.allowBackwardSave()
         }
         ui.isBuffering = true
+        engine.exactSeekEnabled = app.settings.state.value.exactSeek
         engine.load(
             Uri.parse(uriKey),
             target,
@@ -653,6 +669,11 @@ class PlayerActivity : ComponentActivity() {
             if (!playing) saveProgress()
             windowCtl.updatePipParams()
         }
+        engine.onPositionChanged = { pos ->
+            if (isUserSeeking && kotlin.math.abs(pos - userSeekTargetMs) <= USER_SEEK_TOLERANCE_MS) {
+                finishUserSeek(pos)
+            }
+        }
         engine.onTracksChanged = { subtitleManager.refreshTracks() }
         engine.onEnded = {
             ui.ended = true
@@ -681,6 +702,7 @@ class PlayerActivity : ComponentActivity() {
             ui.controlsVisible = true
             clearLoadWatch()
         }
+        engine.exactSeekEnabled = app.settings.state.value.exactSeek
         vlc = engine
         return engine
     }
@@ -752,8 +774,48 @@ class PlayerActivity : ComponentActivity() {
         resumeCtl.allowBackwardSave()
         val max = trustedDurationNow()
         val target = if (max > 0L) ms.coerceIn(0L, max) else ms.coerceAtLeast(0L)
-        if (vlcActive) vlc?.seekTo(target) else if (::player.isInitialized) player.seekTo(target)
+        if (vlcActive) {
+            beginUserSeek(target)
+            vlc?.exactSeekEnabled = app.settings.state.value.exactSeek
+            vlc?.seekTo(target)
+        } else if (::player.isInitialized) {
+            player.seekTo(target)
+        }
         ui.position = target
+    }
+
+    /**
+     * Starts the seekbar gate for a user seek. The gate holds [ui] at the target so the
+     * seekbar never snaps back to the old position while LibVLC decodes the exact frame.
+     */
+    private fun beginUserSeek(target: Long) {
+        isUserSeeking = true
+        userSeekTargetMs = target
+        mainHandler.removeCallbacks(userSeekTimeout)
+        mainHandler.postDelayed(userSeekTimeout, USER_SEEK_TIMEOUT_MS)
+        ui.position = target
+    }
+
+    /** Ends the gate, locks the final position and saves the resume point at once. */
+    private fun finishUserSeek(confirmedPos: Long) {
+        if (!isUserSeeking) return
+        isUserSeeking = false
+        mainHandler.removeCallbacks(userSeekTimeout)
+        val target = userSeekTargetMs
+        userSeekTargetMs = 0L
+        // The user picked this point: drop any old pending resume gate before saving.
+        resumeCtl.arm(0L)
+        val pos = if (confirmedPos > 0L) confirmedPos else target
+        ui.position = pos
+        ui.isBuffering = false
+        saveProgress()
+    }
+
+    private fun cancelUserSeek() {
+        if (!isUserSeeking) return
+        isUserSeeking = false
+        userSeekTargetMs = 0L
+        mainHandler.removeCallbacks(userSeekTimeout)
     }
 
     internal fun speedNow(value: Float) {
@@ -792,6 +854,7 @@ class PlayerActivity : ComponentActivity() {
         engine.setAspect(ui.aspect)
         ui.engineLabel = if (engine.softwareDecoding) "LibVLC · SW" else "LibVLC"
         beginLoadWatch(ui.index, ui.engineLabel ?: "LibVLC")
+        engine.exactSeekEnabled = s.exactSeek
         if (entry != null && ui.duration <= 0L) ui.duration = entry.durationMs
     }
 
@@ -967,6 +1030,7 @@ class PlayerActivity : ComponentActivity() {
 
     internal fun playIndex(index: Int, keepAwake: Boolean) {
         if (index !in uris.indices) return
+        cancelUserSeek()
         saveProgress()
         resumeCtl.arm(0L)
         ui.error = null
@@ -977,6 +1041,7 @@ class PlayerActivity : ComponentActivity() {
         ui.aspect = entry?.aspect ?: app.settings.state.value.defaultAspect
         windowCtl.applyBrightness(entry?.brightness?.takeIf { it > 0f } ?: -1f)
         ui.index = index
+        applySmartOrientation(index)
         ui.title = titles.getOrElse(index) { "Video" }
         ui.folder = folders.getOrElse(index) { "" }
         ui.duration = entry?.durationMs ?: 0L
@@ -1025,7 +1090,17 @@ class PlayerActivity : ComponentActivity() {
         lifecycleScope.launch {
             var immersiveTick = 0
             while (true) {
-                ui.position = positionNow()
+                if (isUserSeeking) {
+                    // Hold the seekbar at the requested target until LibVLC confirms it.
+                    val pos = positionNow()
+                    if (kotlin.math.abs(pos - userSeekTargetMs) <= USER_SEEK_TOLERANCE_MS) {
+                        finishUserSeek(pos)
+                    } else {
+                        ui.position = userSeekTargetMs
+                    }
+                } else {
+                    ui.position = positionNow()
+                }
                 val d = durationNow()
                 if (d > 0) ui.duration = d
                 if (!vlcActive && pendingReadySeekMs > 0L) applyPendingExoSeek()
@@ -1044,6 +1119,8 @@ class PlayerActivity : ComponentActivity() {
 
     internal fun saveProgress(sync: Boolean = false) {
         val uri = uris.getOrNull(ui.index) ?: return
+        // Do not save the old clock while a user seek is still decoding to its target.
+        if (isUserSeeking) return
         if (resumeCtl.targetPending(positionNow())) return
         val pos = positionNow()
         val dur = durationNow()
@@ -1168,6 +1245,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(userSeekTimeout)
         mainHandler.removeCallbacksAndMessages(null)
         engineCoordinator.removeAll()
         sleepAndLoop.removeCallbacks()
@@ -1183,6 +1261,22 @@ class PlayerActivity : ComponentActivity() {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /**
+     * Smart auto-orientation on launch: landscape videos (movies/series) use sensor landscape,
+     * vertical videos (reels/camera clips) use portrait. Rotation metadata (90/270) is applied
+     * before the width/height comparison inside [VideoOrientation].
+     */
+    private fun applySmartOrientation(index: Int) {
+        val uri = uris.getOrNull(index) ?: return
+        val landscape = VideoOrientation.isLandscape(
+            this,
+            Uri.parse(uri),
+            widths.getOrElse(index) { 0 },
+            heights.getOrElse(index) { 0 }
+        )
+        VideoOrientation.apply(this, landscape)
+    }
 
     private fun isSoftwareCodec(name: String): Boolean {
         val n = name.lowercase()

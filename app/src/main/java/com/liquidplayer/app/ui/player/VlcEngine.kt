@@ -48,9 +48,13 @@ class VlcEngine(context: Context) {
         private const val START_TIME_GRACE_MS = 3000L
         /** A seek counts as landed when the clock is this close to the target. */
         private const val SEEK_TOLERANCE_MS = 4000L
+        /** Exact (precise) seeks land within this distance; matches the player seekbar gate. */
+        private const val EXACT_SEEK_TOLERANCE_MS = 1000L
         /** Real setTime() attempts for one resume point, spaced out so the demuxer can catch up. */
         private const val MAX_SEEK_ATTEMPTS = 4
         private const val SEEK_RETRY_MS = 1200L
+        /** Precise seeking decodes from the keyframe, so retry slower to avoid restarting it. */
+        private const val EXACT_SEEK_RETRY_MS = 2500L
         /** Absolute budget for one pending resume seek; after this the clock wins. */
         private const val SEEK_TOTAL_BUDGET_MS = 12000L
     }
@@ -59,6 +63,11 @@ class VlcEngine(context: Context) {
     var onTracksChanged: (() -> Unit)? = null
     var onEnded: (() -> Unit)? = null
     var onError: ((String) -> Unit)? = null
+    /** Called on LibVLC TimeChanged / PositionChanged with the current clock in ms. */
+    var onPositionChanged: ((Long) -> Unit)? = null
+
+    /** True: precise seek (decode to the target). False: fast keyframe seek. */
+    var exactSeekEnabled: Boolean = true
 
     private val appContext: Context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -66,7 +75,8 @@ class VlcEngine(context: Context) {
     private val libVlc: LibVLC = LibVLC(
         appContext,
         arrayListOf(
-            "--input-fast-seek",
+            // No global --input-fast-seek: it forces keyframe seeks and fights precise seeking.
+            // The fast flag is passed per seek through setTime(time, fast).
             "--file-caching=1000",
             "--audio-time-stretch",
             "--no-sub-autodetect-file",
@@ -110,6 +120,8 @@ class VlcEngine(context: Context) {
     private var pendingSeekTries = 0
     /** When the current pending seek was armed (0 = none), used for the total budget. */
     private var pendingSeekArmedAt = 0L
+    /** Earliest time the next setTime() retry may be issued for the pending seek. */
+    private var pendingSeekNextAttemptAt = 0L
     /** True once the single wait for the demuxer to open has been used for this seek. */
     private var openGraceUsed = false
     /** True when the current media was opened with :start-time (resume point in demuxer). */
@@ -124,6 +136,12 @@ class VlcEngine(context: Context) {
         mediaPlayer.setEventListener(object : MediaPlayer.EventListener {
             override fun onEvent(event: MediaPlayer.Event) {
                 if (released) return
+                // Cheap main-thread callback used by the player's user-seek gate.
+                if (event.type == MediaPlayer.Event.TimeChanged ||
+                    event.type == MediaPlayer.Event.PositionChanged
+                ) {
+                    onPositionChanged?.invoke(positionMs())
+                }
                 if (event.type != MediaPlayer.Event.EncounteredError) applyPendingSeek()
                 when (event.type) {
                     MediaPlayer.Event.Playing,
@@ -280,6 +298,9 @@ class VlcEngine(context: Context) {
             // Respect the caller: try hardware first. handleEncounteredError() falls back once.
             runCatching { media.setHWDecoderEnabled(true, false) }
         }
+        // avcodec-fast allows speed tricks (frame skipping). It is independent of avcodec-hw=none
+        // and off by default; keep it explicitly off for exact seeking so decoded frames match time.
+        if (exactSeekEnabled) runCatching { media.addOption(":no-avcodec-fast") }
         runCatching { media.addOption(":no-sub-autodetect-file") }
         if (lastSubtitleDelaySec != 0f) {
             runCatching { media.addOption(":sub-delay=${lastSubtitleDelaySec}") }
@@ -405,8 +426,19 @@ class VlcEngine(context: Context) {
         // Only a duration we already trust (the saved entry's own duration) may limit the
         // target; libvlc's live length is provisional while the file is being parsed.
         if (lastTrustedDurMs > 0L && target > lastTrustedDurMs) target = lastTrustedDurMs
+        if (target == 0L) {
+            // Zero is not held in pendingSeekMs (0 means "no pending seek"), so apply it now.
+            pendingSeekMs = 0L
+            pendingSeekTries = 0
+            pendingSeekNextAttemptAt = 0L
+            startTimeHintUsed = false
+            lastStartMs = 0L
+            if (lengthMs() > 0L) runCatching { mediaPlayer.setTime(0L, !exactSeekEnabled) }
+            return
+        }
         pendingSeekMs = target
         pendingSeekTries = 0
+        pendingSeekNextAttemptAt = 0L
         openGraceUsed = false
         pendingSeekArmedAt = if (target > 0L) System.currentTimeMillis() else 0L
         if (target > 0L) lastStartMs = target
@@ -416,16 +448,22 @@ class VlcEngine(context: Context) {
     private fun applyPendingSeek() {
         if (released || pendingSeekMs <= 0L) return
         val target = pendingSeekMs
-        if (positionMs() >= target - SEEK_TOLERANCE_MS) {
+        val pos = positionMs()
+        val tolerance = if (exactSeekEnabled) EXACT_SEEK_TOLERANCE_MS else SEEK_TOLERANCE_MS
+        // Absolute distance, not >=: a backward seek starts above the target and must still
+        // be issued instead of being mistaken for an already reached resume point.
+        if (kotlin.math.abs(pos - target) <= tolerance) {
             // Only now, with the clock actually at the target, is the pending seek dropped.
-            Log.i(TAG, "resume position reached: pos=${positionMs()}ms target=${target}ms")
+            Log.i(TAG, "seek position reached: pos=$pos target=${target}ms")
             pendingSeekMs = 0L
+            pendingSeekNextAttemptAt = 0L
             resumeReloads = 0
             startTimeHintUsed = false
             return
         }
-        if (pendingSeekArmedAt == 0L) pendingSeekArmedAt = System.currentTimeMillis()
-        val elapsed = System.currentTimeMillis() - pendingSeekArmedAt
+        val now = System.currentTimeMillis()
+        if (pendingSeekArmedAt == 0L) pendingSeekArmedAt = now
+        val elapsed = now - pendingSeekArmedAt
         if (elapsed > SEEK_TOTAL_BUDGET_MS) {
             abandonPendingSeek(target)
             return
@@ -447,13 +485,22 @@ class VlcEngine(context: Context) {
             schedulePendingSeek((START_TIME_GRACE_MS - elapsed).coerceAtLeast(250L))
             return
         }
+        // Every player event calls this. Do not re-issue setTime() while a precise seek is
+        // still decoding / retrying; wait for the scheduled attempt slot instead.
+        if (pendingSeekTries > 0 && now < pendingSeekNextAttemptAt) {
+            schedulePendingSeek((pendingSeekNextAttemptAt - now).coerceAtLeast(100L))
+            return
+        }
         if (pendingSeekTries >= MAX_SEEK_ATTEMPTS) {
             abandonPendingSeek(target)
             return
         }
+        val retryMs = if (exactSeekEnabled) EXACT_SEEK_RETRY_MS else SEEK_RETRY_MS
         pendingSeekTries++
-        runCatching { mediaPlayer.setTime(target) }
-        schedulePendingSeek(SEEK_RETRY_MS)
+        pendingSeekNextAttemptAt = now + retryMs
+        // fast = false asks LibVLC for VLC_PLAYER_SEEK_PRECISE: decode to the exact timestamp.
+        runCatching { mediaPlayer.setTime(target, !exactSeekEnabled) }
+        schedulePendingSeek(retryMs)
     }
 
     /**

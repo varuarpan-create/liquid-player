@@ -10,7 +10,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +50,7 @@ import com.liquidplayer.app.Permissions
 import com.liquidplayer.app.ui.components.GlassCard
 import com.liquidplayer.app.ui.components.GlassPill
 import com.liquidplayer.app.ui.components.LiquidBackground
+import com.liquidplayer.app.ui.components.glowAndVibrateOnTap
 import com.liquidplayer.app.ui.library.FolderScreen
 import com.liquidplayer.app.ui.library.LibraryScreen
 import com.liquidplayer.app.ui.settings.SettingsScreen
@@ -212,11 +213,17 @@ private fun PermissionScreen(
                     Text("Open app settings", color = TextPrimary, fontSize = 12.5.sp)
                 }
                 Spacer(Modifier.height(10.dp))
+                val retryInteraction = remember { MutableInteractionSource() }
                 Text(
                     "Already allowed it? Tap to re-check",
                     color = TextSecondary,
                     fontSize = 11.5.sp,
-                    modifier = Modifier.clickable { onRetry() }
+                    modifier = Modifier.glowAndVibrateOnTap(
+                        interaction = retryInteraction,
+                        onClick = onRetry,
+                        cornerRadius = 10.dp,
+                        pressScale = false
+                    ).padding(horizontal = 6.dp, vertical = 4.dp)
                 )
             }
         }

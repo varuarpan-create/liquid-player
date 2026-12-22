@@ -3,7 +3,7 @@
 A premium AMOLED "liquid glass" video player for Android. Kotlin, Jetpack Compose, Media3
 (ExoPlayer) with an embedded LibVLC engine. Video only: no music features and no playlist tab.
 
-Version 2.4, versionCode 21. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
+Version 2.5, versionCode 22. Package `com.liquidplayer.app`. `minSdk 24`, `compileSdk 35`,
 `targetSdk 35`.
 
 ## Build
@@ -131,6 +131,26 @@ app/src/main/java/com/liquidplayer/app/
   the file resumes.
 - Continue Watching row at the top of the library shows the most recent unfinished videos with
   their progress bars, plus a Folders jump button and a draggable fast-scroll rail.
+
+## v2.5 changelog
+
+- Exact seek: new "Exact Seek (Frame-Accurate)" setting (default ON), persisted in DataStore.
+  LibVLC now seeks with `setTime(target, fast = !exactSeekEnabled)` and `:no-avcodec-fast`,
+  so backward and forward seeks decode to the exact second instead of snapping to a keyframe.
+- Seekbar snap-back fix: a user scrub holds the seekbar at the target (`isUserSeeking` gate)
+  until LibVLC reports a position within 1 second, with a 1.5 second safety timeout. The
+  resume point is saved right after the seek lands.
+- Smart auto-orientation on video launch: real video width, height and rotation metadata are
+  read via `MediaMetadataRetriever` (90/270 degree rotation swaps width and height).
+  Landscape videos open in sensor-landscape, vertical videos open in portrait.
+- Premium pitch-black and glowing-orange glass theme: AMOLED black canvas with orange
+  ambient glow, frosted glass cards, pills and icon buttons, orange accent tokens
+  (`#FF6B00` / `#FF8800`), glowing progress lines with a thumb dot, and frosted "Resume at"
+  and folder count pills.
+- Tap feedback on every interactive element via `Modifier.glowAndVibrateOnTap()`: orange
+  glow burst halo, damped micro-shake and tilt, 0.96 press dip, and a light haptic click.
+- Player activity keeps portrait and landscape rotation without restarting playback
+  (`configChanges` covers orientation, screenSize, keyboardHidden) and stays immersive.
 
 ## v2.4 changelog
 

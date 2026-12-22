@@ -22,6 +22,8 @@ data class AppSettings(
     val seekSeconds: Int = 10,
     val longPressSpeed: Float = 2.0f,
     val autoplayNext: Boolean = true,
+    /** LibVLC precise seeking: decode to the exact timestamp instead of the nearest keyframe. */
+    val exactSeek: Boolean = true,
     val resumeMode: ResumeMode = ResumeMode.ASK,
     val defaultSpeed: Float = 1.0f,
     val defaultAspect: String = "Fit",
@@ -64,6 +66,7 @@ class SettingsStore(private val context: Context) {
         val seek = intPreferencesKey("seek")
         val longPress = floatPreferencesKey("longPress")
         val autoplay = booleanPreferencesKey("autoplay")
+        val exactSeek = booleanPreferencesKey("exactSeek")
         val resume = stringPreferencesKey("resume")
         val speed = floatPreferencesKey("speed")
         val aspect = stringPreferencesKey("aspect")
@@ -94,6 +97,7 @@ class SettingsStore(private val context: Context) {
             seekSeconds = p[Keys.seek] ?: d.seekSeconds,
             longPressSpeed = p[Keys.longPress] ?: d.longPressSpeed,
             autoplayNext = p[Keys.autoplay] ?: d.autoplayNext,
+            exactSeek = p[Keys.exactSeek] ?: d.exactSeek,
             resumeMode = p[Keys.resume]?.let { runCatching { ResumeMode.valueOf(it) }.getOrNull() } ?: d.resumeMode,
             defaultSpeed = p[Keys.speed] ?: d.defaultSpeed,
             defaultAspect = p[Keys.aspect] ?: d.defaultAspect,
@@ -134,6 +138,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.seek] = s.seekSeconds
             p[Keys.longPress] = s.longPressSpeed
             p[Keys.autoplay] = s.autoplayNext
+            p[Keys.exactSeek] = s.exactSeek
             p[Keys.resume] = s.resumeMode.name
             p[Keys.speed] = s.defaultSpeed
             p[Keys.aspect] = s.defaultAspect
@@ -161,6 +166,7 @@ class SettingsStore(private val context: Context) {
     fun setSeekSeconds(v: Int) = update { it.copy(seekSeconds = v) }
     fun setLongPressSpeed(v: Float) = update { it.copy(longPressSpeed = v) }
     fun setAutoplayNext(v: Boolean) = update { it.copy(autoplayNext = v) }
+    fun setExactSeek(v: Boolean) = update { it.copy(exactSeek = v) }
     fun setResumeMode(v: ResumeMode) = update { it.copy(resumeMode = v) }
     fun setDefaultSpeed(v: Float) = update { it.copy(defaultSpeed = v) }
     fun setDefaultAspect(v: String) = update { it.copy(defaultAspect = v) }
